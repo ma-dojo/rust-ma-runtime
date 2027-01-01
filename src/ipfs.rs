@@ -24,6 +24,15 @@ use crate::i18n;
 const OUTBOX_BACKOFF_INITIAL: Duration = Duration::from_secs(1);
 pub const DEFAULT_OUTBOX_BACKOFF_ATTEMPTS: usize = 30;
 
+/// `ma-core` bounds every individual Kubo RPC call with its own short client
+/// timeout (10 s for `pin/add`), so a busy Kubo can fail one publication
+/// attempt even though the same publication succeeds moments later. Transient
+/// transport failures are therefore retried with Fibonacci backoff; the
+/// caller's overall publish timeout still bounds the total work.
+const OWN_PUBLISH_ATTEMPTS: usize = 6;
+const OWN_PUBLISH_RETRY_INITIAL_BACKOFF: Duration = Duration::from_secs(1);
+const OWN_PUBLISH_RETRY_MAX_BACKOFF: Duration = Duration::from_secs(5);
+
 /// Per-outbox Fibonacci backoff for endpoints that could not be reached.
 pub type OutboxState = Arc<OutboxCache>;
 
@@ -205,8 +214,10 @@ pub async fn do_publish_own_document(
 
     let options = DidDocumentPublishOptions {
         key_parts: vec!["runtime".to_string(), runtime_slug],
+        // The configured IPFS timeout bounds every Kubo request this publish
+        // makes, including the recursive pin.
+        timeout: Duration::from_secs(ipns_publish.timeout_secs.max(1)),
         ipns: IpnsPublishOptions {
-            timeout: Duration::from_secs(ipns_publish.timeout_secs.max(1)),
             allow_offline: ipns_publish.allow_offline,
             lifetime: format!("{}h", ipns_publish.lifetime_hours),
             ttl: None,
@@ -219,9 +230,23 @@ pub async fn do_publish_own_document(
         remote_pin: None,
         ..DidDocumentPublishOptions::default()
     };
-    let outcome = publisher
-        .publish_document(doc_cbor, ipns_secret_key, options)
-        .await?;
+    let publisher = &publisher;
+    let outcome = retry_transient_kubo_publish(
+        OWN_PUBLISH_ATTEMPTS,
+        OWN_PUBLISH_RETRY_INITIAL_BACKOFF,
+        OWN_PUBLISH_RETRY_MAX_BACKOFF,
+        || {
+            let doc_cbor = doc_cbor.clone();
+            let ipns_secret_key = Zeroizing::new(ipns_secret_key.to_vec());
+            let options = options.clone();
+            async move {
+                publisher
+                    .publish_document(doc_cbor, ipns_secret_key, options)
+                    .await
+            }
+        },
+    )
+    .await?;
 
     if let Some(remote) = remote_pin {
         if let Err(error) = crate::kubo::replace_named_remote_pin(
@@ -243,6 +268,71 @@ pub async fn do_publish_own_document(
         }
     }
     Ok(())
+}
+
+/// Retry a Kubo publication attempt while the failure looks transient.
+///
+/// Every attempt starts from freshly cloned inputs: Kubo's `dag/put`,
+/// `pin/add` and `name/publish` are idempotent, only the IPNS key is secret and
+/// `ma-core` zeroizes its own copy as soon as the attempt ends.
+async fn retry_transient_kubo_publish<F, Fut, T>(
+    attempts: usize,
+    initial_backoff: Duration,
+    max_backoff: Duration,
+    mut attempt: F,
+) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let attempts = attempts.max(1);
+    let mut previous_backoff = Duration::ZERO;
+    let mut backoff = initial_backoff;
+    for attempt_number in 1..=attempts {
+        match attempt().await {
+            Ok(value) => return Ok(value),
+            Err(error) if attempt_number < attempts && is_transient_kubo_error(&error) => {
+                debug!(
+                    attempt = attempt_number,
+                    backoff_ms = backoff.as_millis(),
+                    error = %format!("{error:#}"),
+                    "own DID document publish attempt failed; retrying"
+                );
+                tokio::time::sleep(backoff).await;
+                let next = std::cmp::min(previous_backoff + backoff, max_backoff);
+                previous_backoff = backoff;
+                backoff = next;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!("the final attempt returns instead of looping")
+}
+
+/// A slow or briefly unavailable Kubo surfaces as a `reqwest` timeout,
+/// connection error, or 5xx response. Everything else (an IPNS key mismatch,
+/// a rejected document, a parsing failure) is a real error and not worth
+/// retrying.
+fn is_transient_kubo_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        if let Some(http) = cause.downcast_ref::<reqwest::Error>() {
+            return http.is_timeout()
+                || http.is_connect()
+                || http.is_body()
+                || http.is_request()
+                || http.status().is_some_and(|status| status.is_server_error());
+        }
+        cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+            matches!(
+                io.kind(),
+                std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::ConnectionRefused
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+            )
+        })
+    })
 }
 
 pub async fn resolve_runtime_root_cid_by_ipns_id(
@@ -1100,10 +1190,90 @@ async fn handle_ipfs_store(
 #[cfg(test)]
 mod tests {
     use super::{
-        do_publish_own_document, record_inbound_contact, IpnsPublishSettings, OutboxCache,
-        INBOX_PROTOCOL_ID,
+        do_publish_own_document, is_transient_kubo_error, record_inbound_contact,
+        retry_transient_kubo_publish, IpnsPublishSettings, OutboxCache, INBOX_PROTOCOL_ID,
     };
+    use anyhow::Context as _;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn own_publish_retries_kubo_timeouts_until_it_succeeds() {
+        let addr = start_hanging_kubo().await;
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_millis(50))
+            .build()
+            .unwrap();
+        let attempts = Arc::new(AtomicUsize::new(0));
+
+        let outcome: anyhow::Result<&'static str> =
+            retry_transient_kubo_publish(4, Duration::ZERO, Duration::ZERO, || {
+                let client = client.clone();
+                let attempts = Arc::clone(&attempts);
+                let url = format!("http://{addr}/api/v0/pin/add");
+                async move {
+                    if attempts.fetch_add(1, Ordering::SeqCst) < 2 {
+                        client
+                            .post(&url)
+                            .send()
+                            .await
+                            .context("kubo pin/add timed out")?;
+                        anyhow::bail!("hanging Kubo never answers");
+                    }
+                    Ok("published")
+                }
+            })
+            .await;
+
+        assert_eq!(outcome.unwrap(), "published");
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn own_publish_timeout_is_classified_as_transient() {
+        let addr = start_hanging_kubo().await;
+        let error = reqwest::Client::builder()
+            .timeout(Duration::from_millis(50))
+            .build()
+            .unwrap()
+            .post(format!("http://{addr}/api/v0/pin/add"))
+            .send()
+            .await
+            .expect_err("hanging Kubo must time out");
+
+        assert!(is_transient_kubo_error(&anyhow::Error::new(error)));
+    }
+
+    #[tokio::test]
+    async fn own_publish_does_not_retry_real_errors() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let result: anyhow::Result<()> =
+            retry_transient_kubo_publish(4, Duration::ZERO, Duration::ZERO, || {
+                let attempts = Arc::clone(&attempts);
+                async move {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    Err(anyhow::anyhow!("existing key has IPNS id mismatch"))
+                }
+            })
+            .await;
+
+        assert!(result.is_err());
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
+    /// Accepts TCP connections and never answers, so every client request hits
+    /// its own timeout.
+    async fn start_hanging_kubo() -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                std::mem::forget(stream);
+            }
+        });
+        addr
+    }
 
     #[tokio::test]
     async fn direct_publish_rejects_invalid_did_document_before_kubo() {

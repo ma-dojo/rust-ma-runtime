@@ -133,17 +133,6 @@ jobs:
           cp "target/${{ matrix.target }}/release/${{ matrix.binary }}" \
              "dist/ma-${{ github.ref_name }}-${{ matrix.target }}${{ matrix.ext }}"
 
-      - name: Install Debian packaging tools
-        if: startsWith(github.ref, 'refs/tags/') && matrix.target == 'x86_64-unknown-linux-gnu'
-        run: sudo apt-get update && sudo apt-get install -y debhelper dpkg-dev
-
-      - name: Build Debian package (amd64)
-        if: startsWith(github.ref, 'refs/tags/') && matrix.target == 'x86_64-unknown-linux-gnu'
-        shell: bash
-        run: |
-          dpkg-buildpackage -b -d --no-sign
-          cp ../ma_*.deb dist/
-
       - name: Upload artifact
         if: startsWith(github.ref, 'refs/tags/')
         uses: actions/upload-artifact@v7
@@ -151,9 +140,62 @@ jobs:
           name: ma-${{ matrix.target }}
           path: dist/
 
+  # Debian packages are built natively, on a runner of the same architecture:
+  # only there does dpkg-shlibdeps see the target's symbol metadata and record
+  # the glibc version the binary actually needs, which is what bounds the
+  # Debian and Ubuntu releases able to install the package.
+  deb:
+    name: deb (${{ matrix.deb_arch }})
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            deb_arch: amd64
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-24.04-arm
+            deb_arch: arm64
+            target: aarch64-unknown-linux-gnu
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-deb-${{ matrix.target }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-deb-${{ matrix.target }}-
+
+      - name: Install Debian packaging tools
+        run: sudo apt-get update && sudo apt-get install -y debhelper dpkg-dev
+
+      - name: Build Debian package
+        shell: bash
+        run: |
+          dpkg-buildpackage -b -nc -d --no-sign -a${{ matrix.deb_arch }}
+          mkdir -p dist
+          cp ../ma_*.deb dist/
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ma-deb-${{ matrix.deb_arch }}
+          path: dist/
+
   release:
     name: GitHub Release
-    needs: build
+    needs: [build, deb]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/')
     permissions:

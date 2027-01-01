@@ -15,6 +15,9 @@ MA_VERSION		?=
 DEB_CHANGED_BY	:= $(shell if [ -n "$$DEBFULLNAME" ] && [ -n "$$DEBEMAIL" ]; then printf '%s <%s>' "$$DEBFULLNAME" "$$DEBEMAIL"; else printf '%s' 'ma maintainers <maintainers@ma.invalid>'; fi)
 DEBSIGN_KEYID	?=
 DEB_SIGN_ARGS	:= $(if $(DEBSIGN_KEYID),-k$(DEBSIGN_KEYID))
+# Target Debian architecture, e.g. `make deb DEB_ARCH=arm64`. Empty builds natively.
+DEB_ARCH		?=
+DEB_ARCH_ARGS	:= $(if $(DEB_ARCH),-a$(DEB_ARCH))
 
 .PHONY: all clean deb distclean docker docker-image docker-push install lint publish release test audit
 
@@ -33,7 +36,7 @@ audit:
 	$(CARGO) audit --deny warnings
 
 deb:
-	dpkg-buildpackage -b -nc -d $(DEB_SIGN_ARGS) --changed-by="$(DEB_CHANGED_BY)"
+	dpkg-buildpackage -b -nc -d $(DEB_ARCH_ARGS) $(DEB_SIGN_ARGS) --changed-by="$(DEB_CHANGED_BY)"
 
 docker:
 	$(DOCKER_COMPOSE) up

@@ -1041,9 +1041,13 @@ impl Boot {
         let signing_key = secrets
             .signing_key()
             .context("failed to derive runtime signing key")?;
-        let kubo_resolver: Arc<ma_core::KuboDidResolver> = Arc::new(ma_core::KuboDidResolver::new(
-            self.config.kubo_rpc_url.clone(),
-        ));
+        let resolve_timeout_secs =
+            crate::startup::get_u64_setting(&self.config, "did_resolve_attempt_timeout_secs", 60);
+        let kubo_resolver: Arc<ma_core::KuboDidResolver> =
+            Arc::new(ma_core::KuboDidResolver::with_timeout(
+                self.config.kubo_rpc_url.clone(),
+                Duration::from_secs(resolve_timeout_secs.max(1)),
+            ));
         let resolver: Arc<dyn ma_core::DidDocumentResolver> = kubo_resolver.clone();
         let refresh_resolver: Arc<dyn ma_core::DidDocumentResolver> = kubo_resolver;
         let shared_resolver = Arc::new(crate::doccache::RuntimeDidResolver::new(

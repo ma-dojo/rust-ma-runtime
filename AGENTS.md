@@ -124,7 +124,13 @@ A minimal status HTTP server runs on `127.0.0.1:5003` (configurable).
 - **Own identity published at startup.** The daemon derives its `did:ma` from
   `ipns_secret_key` via `libp2p-identity`, builds a signed `Document` with
   `did_signing_key` and `did_encryption_key`, and publishes it to Kubo before
-  accepting any connections.
+  accepting any connections. `ma-core` applies the configured IPFS timeout
+  (`ipns_publish_timeout_secs` → `DidDocumentPublishOptions::timeout`) to every
+  Kubo request of the publish, including `pin/add`. The publish is additionally
+  retried with Fibonacci backoff while the failure looks transient (timeout,
+  connection error, 5xx); real errors (key mismatch, rejected document) fail
+  immediately. The overall work stays bounded by
+  `did_document_publishing_timeout_secs`.
 - **Strict input validation.** Every incoming CBOR envelope on `/ma/ipfs/0.0.1`
   carrying an identity-publish request is validated by
   `validate_identity_publish_request`, which parses the signed message, checks

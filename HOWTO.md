@@ -89,6 +89,19 @@ make deb`.
 `make deb` signs the generated Debian files using the default GPG signing key.
 Set `DEBSIGN_KEYID` to a key fingerprint when a specific signing key is needed.
 
+To cross-build the package for another architecture, pass the Debian architecture
+name. For arm64 on an amd64 host:
+
+```sh
+rustup target add aarch64-unknown-linux-gnu
+sudo apt-get install gcc-aarch64-linux-gnu
+make deb DEB_ARCH=arm64
+```
+
+The result is `../ma_<version>_arm64.deb`. A cross-built package declares its
+shared-library dependencies without version constraints, because the build host
+carries no symbol metadata for the target architecture.
+
 **macOS:** same as Linux.  You may need to right-click → Open the first time
 to bypass the Gatekeeper quarantine warning.
 

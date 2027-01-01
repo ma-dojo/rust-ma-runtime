@@ -2629,9 +2629,9 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
 name = "ma-core"
-version = "0.17.4"
+version = "0.17.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "46c03c4f86da982533a2ecfc6fc6b0481cda54b90143382ec1f65214b1023387"
+checksum = "d3df1a4e0f2eadc52d6d1b8399dd834ec09d2def64589ffae1631e34a334108e"
 dependencies = [
  "anyhow",
  "argon2",
@@ -2645,15 +2645,12 @@ dependencies = [
  "clap",
  "coset",
  "directories",
- "futures-util",
  "getrandom 0.2.17",
  "getrandom 0.3.4",
  "getrandom 0.4.4",
- "gloo-timers",
  "hex",
  "ipld-core",
  "iroh",
- "iroh-base",
  "js-sys",
  "libp2p-identity",
  "ml-dsa",
