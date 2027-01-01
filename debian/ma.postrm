@@ -3,14 +3,14 @@ set -e
 
 case "$1" in
     purge)
-        # Forget instance enablement alongside the template unit.
-        if [ -x /usr/bin/deb-systemd-helper ]; then
-            for link in /etc/systemd/system/*.wants/ma@*.service; do
-                [ -L "$link" ] || continue
-                deb-systemd-helper purge "$(basename "$link")" >/dev/null || true
-                rm -f "$link"
-            done
-        fi
+        # Remove the enablement links of every ma@<slug> instance. The template
+        # unit's own deb-systemd-helper state is purged by the debhelper
+        # snippet; instances are not tracked there because deb-systemd-helper
+        # cannot resolve them to their template.
+        for link in /etc/systemd/system/*.wants/ma@*.service; do
+            [ -L "$link" ] || continue
+            rm -f "$link"
+        done
         ;;
 esac
 

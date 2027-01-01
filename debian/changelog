@@ -1,3 +1,10 @@
+ma-runtime (0.7.20) unstable; urgency=medium
+
+  * Enable ma@ma.service with systemctl instead of deb-systemd-helper, which
+    cannot resolve an instance unit name to its template
+
+ -- Lars Bahner <bahner@debian.org>  Fri, 01 Jan 2027 14:00:00 +0100
+
 ma-runtime (0.7.19) unstable; urgency=medium
 
   * Ship ma@.service instead of ma.service so extra runtimes are added as

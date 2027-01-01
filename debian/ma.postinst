@@ -14,10 +14,16 @@ enabled_instances() {
 }
 
 # Enable ma@<slug>.service.
+#
+# deb-systemd-helper cannot enable an instance unit: its unit lookup only
+# looks for the literal unit name, never the template, so
+# `deb-systemd-helper enable ma@ma.service` fails with "unable to read
+# ma@ma.service". systemctl in offline mode reads the template's [Install]
+# section and creates the wants link, which works in a chroot as well as on a
+# running system.
 enable_instance() {
-    if [ -x /usr/bin/deb-systemd-helper ]; then
-        deb-systemd-helper unmask "ma@$1.service" >/dev/null || true
-        deb-systemd-helper enable "ma@$1.service" >/dev/null || true
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl --root=/ --system enable "ma@$1.service" >/dev/null 2>&1 || true
     fi
 }
 
