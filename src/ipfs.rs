@@ -18,7 +18,9 @@ use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 use zeroize::Zeroizing;
 
-use crate::acl::{check_full, AclMap, GroupCache, CAP_IDENTITY_PUBLISH, CAP_IPFS};
+use crate::acl::{
+    check_full, normalise_caller, AclMap, GroupCache, CAP_IDENTITY_PUBLISH, CAP_IPFS,
+};
 use crate::i18n;
 
 const OUTBOX_BACKOFF_INITIAL: Duration = Duration::from_secs(1);
@@ -936,7 +938,8 @@ pub async fn handle_ipfs_message(
     };
 
     let group_cache = ctx.group_cache.clone();
-    check_full(acl, &message.from, &[cap], |key| {
+    let caller = normalise_caller(&message.from, ctx.our_did);
+    check_full(acl, &caller, &[cap], |key| {
         let group_cache = group_cache.clone();
         let name = key.strip_prefix('+').unwrap_or(key).to_string();
         async move {

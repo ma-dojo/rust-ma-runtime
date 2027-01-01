@@ -24,7 +24,7 @@ use ciborium::Value as CborValue;
 use ma_core::{SigningKey, MESSAGE_TYPE_CRUD, MESSAGE_TYPE_CRUD_REPLY};
 use tokio::sync::RwLock;
 
-use crate::acl::{check_full, AclCache, AclMap, GroupCache, SharedAcl, CAP_CRUD};
+use crate::acl::{check_full, normalise_caller, AclCache, AclMap, GroupCache, SharedAcl, CAP_CRUD};
 use crate::entity::{KindRegistry, SendEnvelope};
 use crate::plugin::EntityRegistry;
 use crate::status::SharedStats;
@@ -71,7 +71,8 @@ pub async fn handle_crud_message(
     // so they can never be locked out of ACL management.
     let owners = ctx.stats.read().await.owners.clone();
     if !crate::acl::is_owner(&owners, &message.from) {
-        check_full(acl, &message.from, &[CAP_CRUD], |key| {
+        let caller = normalise_caller(&message.from, &ctx.our_did);
+        check_full(acl, &caller, &[CAP_CRUD], |key| {
             let name = key.strip_prefix('+').unwrap_or(key).to_string();
             async move {
                 Ok(ctx

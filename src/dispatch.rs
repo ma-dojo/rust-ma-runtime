@@ -7,7 +7,7 @@ use ciborium::Value as CborValue;
 use ma_core::{Did, SigningKey, CONTENT_TYPE_TERM, INBOX_PROTOCOL_ID, MESSAGE_TYPE_MESSAGE};
 use tracing::{debug, info, warn};
 
-use crate::acl::{AclCache, GroupCache};
+use crate::acl::{normalise_caller, AclCache, GroupCache};
 use crate::entity::{
     CastInput, CreateEntityRequest, IpldLink, Lifecycle, LocalMessage, PluginMsg, SendEnvelope,
     SetBehaviourRequest,
@@ -335,14 +335,11 @@ async fn enforce_entity_acl(
     };
     let verb_ref = verb_str.unwrap_or("*");
     let group_cache = ctx.group_cache.clone();
-    // Pre-normalize caller: `did:ma:<our_did>#fragment` → `#fragment` so
-    // that the `"#"` local-entity wildcard in ACL maps matches intra-runtime
-    // callers.  This is safe because message signatures are cryptographically
-    // verified — a remote peer cannot forge our DID as the sender.
-    let caller_did = message
-        .from
-        .strip_prefix(&format!("{}#", ctx.our_did))
-        .map_or_else(|| message.from.clone(), |frag| format!("#{frag}"));
+    // Normalise the caller so that the `"#"` and `"#<name>"` principals match
+    // intra-runtime callers (core/ma-acl-v1.md §4). This is safe because
+    // message signatures are cryptographically verified — a remote peer
+    // cannot forge our DID as the sender.
+    let caller_did = normalise_caller(&message.from, &ctx.our_did);
     crate::acl::check_full(&acl_map, &caller_did, &[verb_ref, "*"], |key| {
         let group_cache = group_cache.clone();
         let name = key.strip_prefix('+').unwrap_or(key).to_string();

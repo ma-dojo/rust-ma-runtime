@@ -5,7 +5,7 @@ use std::sync::Arc;
 use tokio::sync::Semaphore;
 use tracing::info;
 
-use crate::acl::check_full;
+use crate::acl::{check_full, normalise_caller};
 use crate::entity::{EntityNode, IpldLink};
 
 use super::helpers::{
@@ -73,7 +73,8 @@ async fn check_entity_management_cap(
     // Holding the guard across an await would block any concurrent write
     // to root_acl (e.g. :acl: update) until the check completes.
     let acl = ctx.root_acl.read().await.clone();
-    check_full(&acl, &message.from, caps, |key| {
+    let caller = normalise_caller(&message.from, &ctx.our_did);
+    check_full(&acl, &caller, caps, |key| {
         let name = key.strip_prefix('+').unwrap_or(key).to_string();
         async move {
             Ok(ctx
@@ -162,7 +163,10 @@ async fn handle_entity_delete(
     ctx: &CrudHandlerCtx,
 ) -> Result<()> {
     // Delete entity — requires `delete` + `entities` in root ACL.
-    check_entity_management_cap(message, ctx, &["delete", "entities"]).await?;
+    // Both capabilities are required. A single check has OR semantics
+    // (core/ma-acl-v1.md §7), so the two are checked separately.
+    check_entity_management_cap(message, ctx, &["delete"]).await?;
+    check_entity_management_cap(message, ctx, &["entities"]).await?;
     let manifest = load_manifest(ctx).await?;
     if !manifest.entities.contains_key(name) {
         return send_crud_error(message, reply_type, ctx, "entity-not-found").await;
