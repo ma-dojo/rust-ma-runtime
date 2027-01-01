@@ -140,6 +140,37 @@ jobs:
           name: ma-${{ matrix.target }}
           path: dist/
 
+  # Mirrors `make test` in the Makefile: keep both in sync so a green
+  # `make test` means a green run here.
+  clippy:
+    name: clippy / fmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-clippy-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-clippy-
+
+      - name: Run clippy
+        run: cargo clippy --all-targets --all-features -- -D warnings -W clippy::pedantic -W clippy::nursery
+
+      - name: Check formatting
+        run: cargo fmt -- --check
+
   # Debian packages are built natively, on a runner of the same architecture:
   # only there does dpkg-shlibdeps see the target's symbol metadata and record
   # the glibc version the binary actually needs, which is what bounds the

@@ -3,6 +3,7 @@ CARGO    			:= cargo
 RELEASE  			:= target/release/$(BINARY)
 DEBUG    			:= target/debug/$(BINARY)
 CLIPPY_STRICT := --all-targets --all-features -- -D warnings -W clippy::pedantic -W clippy::nursery
+WASM_TARGET		?= wasm32-unknown-unknown
 SRCS					:= Cargo.toml Cargo.lock src/i18n.yaml $(shell find src -name '*.rs')
 PREFIX   			?= /usr//bin
 PUBLISH_SH    := .publish.sh
@@ -19,7 +20,7 @@ DEB_SIGN_ARGS	:= $(if $(DEBSIGN_KEYID),-k$(DEBSIGN_KEYID))
 DEB_ARCH		?=
 DEB_ARCH_ARGS	:= $(if $(DEB_ARCH),-a$(DEB_ARCH))
 
-.PHONY: all clean deb distclean docker docker-image docker-push install lint publish release test audit
+.PHONY: all clean deb distclean docker docker-image docker-push fmt-check install lint publish release test audit toolchain
 
 all: $(BINARY)
 
@@ -28,12 +29,27 @@ lint:
 	$(CARGO) fmt --check
 	mdl *.md
 
-test: audit
+# CI always installs the latest stable Rust. A local stable that lags behind
+# silently misses newly added clippy lints, so refresh it before the checks.
+toolchain:
+	@if command -v rustup >/dev/null 2>&1; then \
+		rustup update stable --no-self-update; \
+		rustup target add --toolchain stable $(WASM_TARGET); \
+	else \
+		echo "warning: rustup not found; cannot confirm the toolchain matches CI" >&2; \
+	fi
+
+# Mirrors .github/workflows/ci.yml: the build/test matrix plus the clippy/fmt
+# job, so a green `make test` means a green CI run.
+test: toolchain audit fmt-check
 	$(CARGO) clippy $(CLIPPY_STRICT)
 	$(CARGO) test --all-features
 
 audit:
 	$(CARGO) audit --deny warnings
+
+fmt-check:
+	$(CARGO) fmt --check
 
 deb:
 	dpkg-buildpackage -b -nc -d $(DEB_ARCH_ARGS) $(DEB_SIGN_ARGS) --changed-by="$(DEB_CHANGED_BY)"
