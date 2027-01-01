@@ -5,13 +5,15 @@
 //! [`crate::kubo`] and `ma_core` talk to — enough to drive the manifest writer
 //! and other IPFS-backed flows without a real Kubo daemon.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use axum::{
     body::Bytes,
     extract::{RawQuery, State},
+    http::StatusCode,
+    response::IntoResponse,
     routing::post,
     Router,
 };
@@ -31,7 +33,10 @@ pub async fn test_endpoint(secret: [u8; 32]) -> Box<dyn ma_core::MaEndpoint> {
 }
 
 #[derive(Clone, Default)]
-struct Store(Arc<Mutex<HashMap<String, Vec<u8>>>>);
+struct Store {
+    blocks: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    cat_rejects: Arc<Mutex<HashSet<String>>>,
+}
 
 /// Remote-pin records keyed by `(service, name, cid)`; enough for the runtime's
 /// named-pin reconciliation. Also tracks how many add requests arrived and can
@@ -93,8 +98,14 @@ impl MockKubo {
     /// tests can serve plugin behaviour blobs through `/api/v0/cat`.
     pub async fn add_bytes(&self, bytes: Vec<u8>) -> String {
         let cid = fake_cid(&bytes);
-        self.store.0.lock().await.insert(cid.clone(), bytes);
+        self.store.blocks.lock().await.insert(cid.clone(), bytes);
         cid
+    }
+
+    /// Make `/api/v0/cat` fail for this CID, as Kubo does for non-UnixFS
+    /// blocks such as DAG-CBOR manifests and DID documents.
+    pub async fn reject_cat(&self, cid: &str) {
+        self.store.cat_rejects.lock().await.insert(cid.to_string());
     }
 
     /// Seed a remote pin record as a pinning service would report it.
@@ -196,32 +207,54 @@ fn percent_decode(s: &str) -> String {
 async fn dag_put(State(store): State<Store>, body: Bytes) -> String {
     let json = extract_json(&body);
     let cid = fake_cid(&json);
-    store.0.lock().await.insert(cid.clone(), json);
+    store.blocks.lock().await.insert(cid.clone(), json);
     format!("{{\"Cid\":{{\"/\":\"{cid}\"}}}}")
 }
 
 async fn dag_get(State(store): State<Store>, RawQuery(q): RawQuery) -> Vec<u8> {
     let cid = query_arg(q.as_deref(), "arg").unwrap_or_default();
-    store.0.lock().await.get(&cid).cloned().unwrap_or_default()
+    store
+        .blocks
+        .lock()
+        .await
+        .get(&cid)
+        .cloned()
+        .unwrap_or_default()
 }
 
-async fn cat(State(store): State<Store>, RawQuery(q): RawQuery) -> Vec<u8> {
+async fn cat(State(store): State<Store>, RawQuery(q): RawQuery) -> impl IntoResponse {
     let arg = query_arg(q.as_deref(), "arg").unwrap_or_default();
     let cid = arg.strip_prefix("/ipfs/").unwrap_or(&arg);
-    store.0.lock().await.get(cid).cloned().unwrap_or_default()
+    if store.cat_rejects.lock().await.contains(cid) {
+        return (StatusCode::BAD_REQUEST, b"unknown node type".to_vec());
+    }
+    let bytes = store
+        .blocks
+        .lock()
+        .await
+        .get(cid)
+        .cloned()
+        .unwrap_or_default();
+    (StatusCode::OK, bytes)
 }
 
 async fn add(State(store): State<Store>, body: Bytes) -> String {
     let bytes = extract_multipart_file(&body);
     let cid = fake_cid(&bytes);
-    store.0.lock().await.insert(cid.clone(), bytes);
+    store.blocks.lock().await.insert(cid.clone(), bytes);
     format!("{{\"Hash\":\"{cid}\"}}")
 }
 
 async fn block_get(State(store): State<Store>, RawQuery(q): RawQuery) -> Vec<u8> {
     let arg = query_arg(q.as_deref(), "arg").unwrap_or_default();
     let cid = arg.strip_prefix("/ipfs/").unwrap_or(&arg);
-    store.0.lock().await.get(cid).cloned().unwrap_or_default()
+    store
+        .blocks
+        .lock()
+        .await
+        .get(cid)
+        .cloned()
+        .unwrap_or_default()
 }
 
 async fn dag_resolve(RawQuery(q): RawQuery) -> String {

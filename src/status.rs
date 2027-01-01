@@ -455,7 +455,7 @@ async fn handle_gateway_path(
     }
 
     let kubo_rpc_url = state.stats.read().await.kubo_rpc_url.clone();
-    match kubo_cat_ipfs_path(&kubo_rpc_url, &format!("/{namespace}/{path}")).await {
+    match kubo_gateway_bytes(&kubo_rpc_url, &format!("/{namespace}/{path}")).await {
         Ok(Some(bytes)) => (
             StatusCode::OK,
             [
@@ -514,6 +514,25 @@ async fn serve_operator_path(state: StatusState, path: &str) -> axum::response::
             )
         }
     }
+}
+
+/// Fetch bytes for an `/ipfs/…` or `/ipns/…` gateway path.
+///
+/// Kubo's `cat` streams UnixFS file content but refuses non-UnixFS nodes
+/// (DAG-CBOR manifests and DID documents fail with `unknown node type`). When
+/// `cat` yields no content for a root path — no subpath after the namespace —
+/// fall back to resolving the path to a CID and reading its raw block, the
+/// same way `/ipld/{*path}` does.
+async fn kubo_gateway_bytes(kubo_url: &str, ipfs_path: &str) -> anyhow::Result<Option<Vec<u8>>> {
+    let has_subpath = ipfs_path
+        .strip_prefix("/ipfs/")
+        .or_else(|| ipfs_path.strip_prefix("/ipns/"))
+        .is_some_and(|rest| rest.contains('/'));
+    let cat = kubo_cat_ipfs_path(kubo_url, ipfs_path).await;
+    if cat.as_ref().is_ok_and(|bytes| bytes.is_some()) || has_subpath {
+        return cat;
+    }
+    kubo_block_get_ipld_path(kubo_url, ipfs_path).await
 }
 
 async fn kubo_cat_ipfs_path(kubo_url: &str, ipfs_path: &str) -> anyhow::Result<Option<Vec<u8>>> {
@@ -817,8 +836,9 @@ pub async fn bootstrap_minimal_manifest(
 #[cfg(test)]
 mod tests {
     use super::{
-        default_config_string, kubo_block_get_ipld_path, normalize_operator_source,
-        operator_asset_path, operator_source_trust_notice, OPERATOR_CONFIG_KEY,
+        default_config_string, kubo_block_get_ipld_path, kubo_gateway_bytes,
+        normalize_operator_source, operator_asset_path, operator_source_trust_notice,
+        OPERATOR_CONFIG_KEY,
     };
     use crate::crud::config::DEFAULT_OPERATOR_SOURCE;
 
@@ -884,6 +904,22 @@ mod tests {
         let fetched = kubo_block_get_ipld_path(kubo.url(), &path)
             .await
             .expect("block get should succeed")
+            .expect("block should exist");
+
+        assert_eq!(fetched, bytes);
+    }
+
+    #[tokio::test]
+    async fn gateway_falls_back_to_raw_block_for_non_unixfs_nodes() {
+        let kubo = crate::testkubo::MockKubo::start().await;
+        let bytes = vec![0xa1, 0x61, b'*', 0x81, 0x63, b'r', b'p', b'c'];
+        let cid = kubo.add_bytes(bytes.clone()).await;
+        kubo.reject_cat(&cid).await;
+        let path = format!("/ipfs/{cid}");
+
+        let fetched = kubo_gateway_bytes(kubo.url(), &path)
+            .await
+            .expect("gateway fetch should succeed")
             .expect("block should exist");
 
         assert_eq!(fetched, bytes);
