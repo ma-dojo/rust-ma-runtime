@@ -1,5 +1,5 @@
 [Unit]
-Description=ma runtime daemon
+Description=ma runtime daemon (%i)
 Documentation=https://github.com/ma-dojo/rust-ma-runtime
 Wants=network-online.target
 After=network-online.target
@@ -10,7 +10,9 @@ User=ma
 Group=ma
 Environment=XDG_CONFIG_HOME=/etc
 Environment=XDG_DATA_HOME=/var/log
-ExecStart=/usr/bin/ma --config /etc/ma/ma.yaml --log-file /var/log/ma/ma.log
+# The instance name is the runtime slug: <slug>.yaml, <slug>.bin and
+# <slug>.log are derived from it.
+ExecStart=/usr/bin/ma --slug %i
 Restart=on-failure
 RestartSec=5s
 UMask=0077

@@ -1,0 +1,16 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+    remove)
+        # Stop every enabled ma@<slug> instance before the binary goes away.
+        if [ -d /run/systemd/system ]; then
+            for link in /etc/systemd/system/*.wants/ma@*.service; do
+                [ -L "$link" ] || continue
+                systemctl --system stop "$(basename "$link")" >/dev/null 2>&1 || true
+            done
+        fi
+        ;;
+esac
+
+#DEBHELPER#

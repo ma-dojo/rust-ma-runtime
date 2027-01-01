@@ -9,7 +9,7 @@ Homepage: https://github.com/ma-dojo/rust-ma-runtime
 
 Package: ma
 Architecture: any
-Depends: ${misc:Depends}, ${shlibs:Depends}, adduser
+Depends: ${misc:Depends}, ${shlibs:Depends}, adduser, init-system-helpers
 Recommends: logrotate
 Description: decentralised ma runtime daemon
  The ma runtime hosts Wasm entities, publishes its did:ma identity through

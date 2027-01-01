@@ -1,3 +1,11 @@
+ma-runtime (0.7.19) unstable; urgency=medium
+
+  * Ship ma@.service instead of ma.service so extra runtimes are added as
+    slugs; ma@ma stays the default instance and the old ma.service is
+    migrated on upgrade
+
+ -- Lars Bahner <bahner@debian.org>  Fri, 01 Jan 2027 12:00:00 +0100
+
 ma-runtime (0.7.18) unstable; urgency=medium
 
   * Allow Extism HTTP per entity via attributes.allowed_hosts

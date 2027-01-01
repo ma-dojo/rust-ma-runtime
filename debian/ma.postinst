@@ -1,6 +1,34 @@
 #!/bin/sh
 set -e
 
+# ma@.service is an instance template: ma@<slug> runs the runtime for one slug
+# and derives /etc/ma/<slug>.yaml, /etc/ma/<slug>.bin and
+# /var/log/ma/<slug>.log from the instance name.
+
+# Print every enabled ma@<slug>.service instance, one unit name per line.
+enabled_instances() {
+    for link in /etc/systemd/system/*.wants/ma@*.service; do
+        [ -L "$link" ] || continue
+        basename "$link"
+    done
+}
+
+# Enable ma@<slug>.service.
+enable_instance() {
+    if [ -x /usr/bin/deb-systemd-helper ]; then
+        deb-systemd-helper unmask "ma@$1.service" >/dev/null || true
+        deb-systemd-helper enable "ma@$1.service" >/dev/null || true
+    fi
+}
+
+# True when the pre-template ma.service was enabled.
+legacy_service_enabled() {
+    for link in /etc/systemd/system/*.wants/ma.service; do
+        [ -L "$link" ] && return 0
+    done
+    [ -x /usr/bin/deb-systemd-helper ] && deb-systemd-helper --quiet was-enabled ma.service
+}
+
 case "$1" in
     configure)
         if ! getent group ma >/dev/null; then
@@ -11,6 +39,45 @@ case "$1" in
                 --shell /usr/sbin/nologin ma
         fi
         systemd-tmpfiles --create /usr/lib/tmpfiles.d/ma.conf
+
+        # Packages before the instance template shipped a plain ma.service.
+        # Stop it and drop its enablement so no untracked daemon is left
+        # running after the upgrade; ma@ma takes over below.
+        legacy=no
+        if legacy_service_enabled; then
+            legacy=yes
+            if [ -d /run/systemd/system ]; then
+                systemctl --system stop ma.service >/dev/null 2>&1 || true
+            fi
+            if [ -x /usr/bin/deb-systemd-helper ]; then
+                deb-systemd-helper disable ma.service >/dev/null || true
+                deb-systemd-helper purge ma.service >/dev/null || true
+            fi
+        fi
+        # Drop enablement links the removed ma.service unit left dangling.
+        for link in /etc/systemd/system/*.wants/ma.service /etc/systemd/system/ma.service; do
+            if [ -L "$link" ] && [ ! -e "$link" ]; then
+                rm -f "$link"
+            fi
+        done
+
+        # ma@ma is the default instance. Keep it enabled unless the
+        # administrator has already enabled another instance, e.g. ma@joanna.
+        if [ "$legacy" = yes ] || [ -z "$(enabled_instances)" ]; then
+            enable_instance ma
+        fi
+
+        if [ -d /run/systemd/system ]; then
+            systemctl --system daemon-reload >/dev/null || true
+            if [ -n "$2" ]; then
+                action=restart
+            else
+                action=start
+            fi
+            for unit in $(enabled_instances); do
+                systemctl --system "$action" "$unit" >/dev/null 2>&1 || true
+            done
+        fi
         ;;
 esac
 

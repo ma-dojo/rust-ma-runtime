@@ -1,0 +1,17 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+    purge)
+        # Forget instance enablement alongside the template unit.
+        if [ -x /usr/bin/deb-systemd-helper ]; then
+            for link in /etc/systemd/system/*.wants/ma@*.service; do
+                [ -L "$link" ] || continue
+                deb-systemd-helper purge "$(basename "$link")" >/dev/null || true
+                rm -f "$link"
+            done
+        fi
+        ;;
+esac
+
+#DEBHELPER#

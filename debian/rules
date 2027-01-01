@@ -40,6 +40,13 @@ override_dh_auto_test:
 override_dh_auto_install:
 	install -D -m 0755 $(TARGET_DIR)/release/ma debian/ma/usr/bin/ma
 
+# The package ships the instance template unit ma@.service. Instance
+# enablement and the migration from the pre-template ma.service live in
+# debian/ma.postinst, so debhelper must not try to enable or start the
+# template itself.
+override_dh_installsystemd:
+	dh_installsystemd --no-enable --no-start
+
 # A cross build has no shlibs/symbols metadata for the target architecture, so
 # point dpkg-shlibdeps at the cross sysroot libraries and rewrite the cross
 # toolchain package names (libgcc-s1-arm64-cross) and arch qualifiers

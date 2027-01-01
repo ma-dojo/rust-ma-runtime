@@ -70,11 +70,31 @@ dependencies and run:
 make deb
 ```
 
-Install the resulting `../ma_*.deb`. The package creates and enables
-`ma.service`, which runs as the dedicated `ma` system user. Its configuration
-and encrypted key bundle live in `/etc/ma`; logs are written to
-`/var/log/ma/ma.log` and rotated weekly. Use `systemctl status ma` and
-`journalctl -u ma` to inspect the service.
+Install the resulting `../ma_*.deb`. The package ships the systemd template
+unit `ma@.service` and enables the default instance `ma@ma.service`, which
+runs as the dedicated `ma` system user. The instance name is the runtime
+slug: configuration and encrypted key bundle live in `/etc/ma/<slug>.yaml`
+and `/etc/ma/<slug>.bin`, logs in `/var/log/ma/<slug>.log` and are rotated
+weekly. Use `systemctl status ma@ma` and `journalctl -u ma@ma` to inspect the
+service.
+
+### Running more than one runtime
+
+Every `ma@<slug>` instance is one runtime. Add another runtime by enabling
+another instance:
+
+```sh
+systemctl enable --now ma@joanna
+```
+
+Its first start writes `/etc/ma/joanna.yaml` and `/etc/ma/joanna.bin`, exactly
+like a manual first run. Two things to watch for when adding instances:
+
+- every instance binds its status server to `127.0.0.1:5003` by default, so
+  set a distinct `status_bind` (for example `status_bind: 127.0.0.1:5004`) in
+  each extra instance's YAML;
+- do not set `log_file` in the YAML: the slug already derives
+  `/var/log/ma/<slug>.log`.
 
 `make deb` uses the active Rust toolchain and skips only Debian's package
 database check. This supports a current Rust toolchain installed outside APT;
