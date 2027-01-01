@@ -518,7 +518,7 @@ async fn serve_operator_path(state: StatusState, path: &str) -> axum::response::
 
 /// Fetch bytes for an `/ipfs/…` or `/ipns/…` gateway path.
 ///
-/// Kubo's `cat` streams UnixFS file content but refuses non-UnixFS nodes
+/// Kubo's `cat` streams `UnixFS` file content but refuses non-`UnixFS` nodes
 /// (DAG-CBOR manifests and DID documents fail with `unknown node type`). When
 /// `cat` yields no content for a root path — no subpath after the namespace —
 /// fall back to resolving the path to a CID and reading its raw block, the
@@ -529,7 +529,7 @@ async fn kubo_gateway_bytes(kubo_url: &str, ipfs_path: &str) -> anyhow::Result<O
         .or_else(|| ipfs_path.strip_prefix("/ipns/"))
         .is_some_and(|rest| rest.contains('/'));
     let cat = kubo_cat_ipfs_path(kubo_url, ipfs_path).await;
-    if cat.as_ref().is_ok_and(|bytes| bytes.is_some()) || has_subpath {
+    if cat.as_ref().is_ok_and(Option::is_some) || has_subpath {
         return cat;
     }
     kubo_block_get_ipld_path(kubo_url, ipfs_path).await
