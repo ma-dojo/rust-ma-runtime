@@ -10,9 +10,10 @@ User=ma
 Group=ma
 Environment=XDG_CONFIG_HOME=/etc
 Environment=XDG_DATA_HOME=/var/log
-# The instance name is the runtime slug: <slug>.yaml, <slug>.bin and
-# <slug>.log are derived from it.
-ExecStart=/usr/bin/ma --slug %i
+# The instance name is the runtime slug, and the config lives in /etc/ma.
+# --slug derives /etc/ma/<slug>.bin and /var/log/ma/<slug>.log; both paths
+# are also spelled out so the unit never depends on XDG defaults alone.
+ExecStart=/usr/bin/ma --slug %i --config /etc/ma/%i.yaml --log-file /var/log/ma/%i.log
 Restart=on-failure
 RestartSec=5s
 UMask=0077
