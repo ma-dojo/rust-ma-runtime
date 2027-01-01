@@ -43,7 +43,7 @@ pub(super) fn parse_path(path: &str) -> Result<(&str, Vec<String>)> {
 pub(super) enum CrudOp {
     /// `[".path"]`
     Get(String),
-    /// `[".path", value]` — value is a CBOR scalar or `/ipfs/…`, `/ipns/…` reference
+    /// `[".path", value]` — value is a CBOR scalar or a `CIDv1` reference
     Set(String, CborValue),
     /// `[".path", ""]` — empty string value means delete
     Delete(String),
@@ -53,7 +53,7 @@ pub(super) enum CrudOp {
 ///
 /// - `[".path"]`          → GET
 /// - `[".path", ""]`      → DELETE (empty string = delete)
-/// - `[".path", value]`   → SET (value is a CBOR scalar or `/ipfs/…`, `/ipns/…` reference)
+/// - `[".path", value]`   → SET (value is a CBOR scalar or a `CIDv1` reference)
 pub(super) fn decode_crud_payload(content: &[u8]) -> Result<CrudOp> {
     let val: CborValue =
         ciborium::de::from_reader(content).context("invalid CBOR in CRUD payload")?;
@@ -88,18 +88,23 @@ pub(super) fn decode_crud_payload(content: &[u8]) -> Result<CrudOp> {
 /// True if `s` is a bare base32 `CIDv1`.
 ///
 /// Structured CRUD fields store deterministic IPLD links, so IPNS and
-/// path/URI forms are intentionally rejected here.
+/// gateway path forms are intentionally rejected here.
 pub(super) fn is_cidv1_ref(s: &str) -> bool {
     s.starts_with('b') && Cid::try_from(s).is_ok_and(|cid| cid.version() == Version::V1)
 }
 
-/// Validate and return a bare `CIDv1` reference. Returns `None` if `s` is not a
-/// bare `CIDv1` (see [`is_cidv1_ref`]).
+/// Validate a `CIDv1` reference and return it as a bare CID.
+///
+/// Accepts the bare form and the `/ipfs/<cidv1>` form of the same value, so a
+/// CID that arrived as an IPFS path can be written back verbatim. `/ipns/…`
+/// and `CIDv0` are rejected: a stored link must be deterministic. Returns
+/// `None` if `s` is neither (see [`is_cidv1_ref`]).
 pub(super) fn cidv1_ref(s: &str) -> Option<String> {
-    if !is_cidv1_ref(s) {
+    let bare = s.strip_prefix("/ipfs/").unwrap_or(s);
+    if !is_cidv1_ref(bare) {
         return None;
     }
-    Some(s.to_string())
+    Some(bare.to_string())
 }
 
 // ── Manifest helpers ───────────────────────────────────────────────────────────
@@ -1186,7 +1191,9 @@ async fn send_crud_reply_raw(
 
 #[cfg(test)]
 mod tests {
-    use super::{affected_kind_protocols, decode_crud_payload, is_cidv1_ref, parse_path, CrudOp};
+    use super::{
+        affected_kind_protocols, cidv1_ref, decode_crud_payload, is_cidv1_ref, parse_path, CrudOp,
+    };
     use ciborium::Value as CborValue;
     use std::collections::{BTreeMap, HashMap};
 
@@ -1312,6 +1319,26 @@ mod tests {
             "QmYwAPJzv5CZsnAzt8auVTLBhdgcq7M4Z6b5q8v8z6C6xF"
         ));
         assert!(!is_cidv1_ref("plain text"));
+    }
+
+    #[test]
+    fn cidv1_ref_accepts_bare_and_ipfs_prefixed_cidv1() {
+        let bare = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+        assert_eq!(cidv1_ref(bare), Some(bare.to_string()));
+        assert_eq!(cidv1_ref(&format!("/ipfs/{bare}")), Some(bare.to_string()));
+    }
+
+    #[test]
+    fn cidv1_ref_rejects_subpaths_ipns_cidv0_and_plain_text() {
+        let bare = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+        assert_eq!(cidv1_ref(&format!("/ipfs/{bare}/entities/alice")), None);
+        assert_eq!(cidv1_ref("/ipns/k51qzi5uqu5dl"), None);
+        assert_eq!(
+            cidv1_ref("QmYwAPJzv5CZsnAzt8auVTLBhdgcq7M4Z6b5q8v8z6C6xF"),
+            None
+        );
+        assert_eq!(cidv1_ref("plain text"), None);
+        assert_eq!(cidv1_ref("/ipld/bafkreidummy"), None);
     }
 
     #[test]

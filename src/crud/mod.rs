@@ -4,8 +4,8 @@
 //! a 1- or 2-element CBOR array payload:
 //!
 //!   GET:    `["/ns/key"]`
-//!   SET:    `["/ns/key", value]`   — value is a scalar or a `/ipfs/<cid>` /
-//!                                    `/ipns/<key>` reference
+//!   SET:    `["/ns/key", value]`   — value is a scalar or a `CIDv1` reference
+//!                                    (bare `bafy…` or `/ipfs/bafy…`)
 //!   DELETE: `["/ns/key", ""]`      — empty string value means delete
 //!
 //! All replies use `application/vnd.ma.crud.reply`.
