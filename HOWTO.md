@@ -9,7 +9,7 @@ peer-to-peer network.
 ## What you are setting up
 
 `ma` is a personal daemon that gives you a permanent
-[`did:ma:` identity](https://github.com/bahner/ma-spec) on the decentralised
+[`did:ma:` identity](https://github.com/ma-dojo/ma-spec) on the decentralised
 web.  It acts as a bridge between browser-based actors (operator) and IPFS, and
 hosts your own Wasm plugins — entities — that anyone with your DID can call.
 
@@ -595,7 +595,7 @@ plugins used in the standard bootstrap.
 
 If you want to understand the message types being exchanged under the hood
 — content-types, wire format, inbox and CRUD protocols — the
-[ma-spec](https://github.com/bahner/ma-spec) repository has the full
+[ma-spec](https://github.com/ma-dojo/ma-spec) repository has the full
 specification.
 
 ---
