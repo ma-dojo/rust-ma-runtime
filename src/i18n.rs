@@ -138,6 +138,31 @@ const MESSAGE_IDS: &[&str] = &[
     "did-publish-request-received",
     "did-publish-resolve-failed",
     "document-published",
+    "embedded-bitswap-reply-failed",
+    "embedded-bitswap-stream-limit",
+    "embedded-bitswap-stream-read-failed",
+    "embedded-bitswap-unsolicited-block",
+    "embedded-block-fetched",
+    "embedded-block-peer-failed",
+    "embedded-block-requesting",
+    "embedded-dht-bootstrap-incomplete",
+    "embedded-dht-provider-announcing",
+    "embedded-dht-provider-discovered",
+    "embedded-dht-publish-complete",
+    "embedded-dht-publish-deferred",
+    "embedded-dht-publish-failed",
+    "embedded-dht-retrying",
+    "embedded-gc-removed",
+    "embedded-ipns-lookup-failed",
+    "embedded-ipns-published",
+    "embedded-ipns-record-rejected",
+    "embedded-listener-error",
+    "embedded-mdns-discovered",
+    "embedded-network-started",
+    "embedded-pin-updated",
+    "embedded-serve-skipped",
+    "embedded-store-gc-failed",
+    "embedded-store-quota-reclaimed",
     "entity-created",
     "entity-deleted",
     "entity-dispatched",
@@ -407,6 +432,20 @@ fn runtime_root_log_keys_are_present_in_every_locale() {
             "runtime-root-publish-timeout",
             "root-cid-persist-failed",
         ] {
+            let value = messages
+                .get(key)
+                .unwrap_or_else(|| panic!("missing {key} in {code}"));
+            assert_ne!(value.as_str(), key, "missing {key} entry in {code}");
+        }
+    }
+}
+
+#[test]
+fn every_log_key_is_translated_in_every_locale() {
+    let all_messages = bundled_messages();
+
+    for (code, messages) in &all_messages {
+        for &key in MESSAGE_IDS {
             let value = messages
                 .get(key)
                 .unwrap_or_else(|| panic!("missing {key} in {code}"));
