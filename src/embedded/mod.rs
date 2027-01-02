@@ -24,6 +24,33 @@ use tracing::debug;
 pub use limits::Limits;
 use store::{BlockStore, CODEC_DAG_CBOR};
 
+/// The CID a value path such as `/ipfs/<cid>` points at.
+pub fn value_to_cid(value: &str) -> String {
+    let trimmed = value.trim();
+    trimmed
+        .strip_prefix("/ipfs/")
+        .unwrap_or(trimmed)
+        .to_string()
+}
+
+fn parse_cid(cid: &str) -> Result<Cid> {
+    Cid::try_from(cid).with_context(|| format!("invalid CID {cid:?}"))
+}
+
+#[cfg(test)]
+pub fn temp_root(label: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "ma-embedded-{label}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
 /// An embedded, in-process content node rooted at a directory.
 pub struct EmbeddedNode {
     store: BlockStore,
@@ -31,9 +58,9 @@ pub struct EmbeddedNode {
 
 impl EmbeddedNode {
     /// Open (or create) a node rooted at `root`.
-    pub fn open_with_limits(root: impl Into<PathBuf>, limits: Limits) -> Result<Self> {
+    pub fn open(root: impl Into<PathBuf>, limits: Limits) -> Result<Self> {
         Ok(Self {
-            store: BlockStore::open_with_limits(root, limits)?,
+            store: BlockStore::open(root, limits)?,
         })
     }
 
@@ -67,25 +94,24 @@ impl EmbeddedNode {
         self.store.put_block(bytes, CODEC_DAG_CBOR)
     }
 
+    /// Read a block's bytes from the local store.
+    fn read_block(&self, cid: &str) -> Result<Vec<u8>> {
+        self.store
+            .get_block(&parse_cid(cid)?)
+            .with_context(|| format!("fetching {cid}"))
+    }
+
     /// Fetch a `dag-cbor` block and deserialise it directly from DAG-CBOR
     /// (Kubo's `dag/get` with `output-codec=dag-cbor`), preserving IPLD links.
     pub fn dag_get_cbor<T: DeserializeOwned>(&self, cid: &str) -> Result<T> {
-        let parsed = Cid::try_from(cid).with_context(|| format!("invalid CID {cid:?}"))?;
-        let bytes = self
-            .store
-            .get_block(&parsed)
-            .with_context(|| format!("fetching {cid}"))?;
+        let bytes = self.read_block(cid)?;
         serde_ipld_dagcbor::from_slice::<T>(&bytes)
             .map_err(|e| anyhow!("failed to decode DAG-CBOR block {cid}: {e}"))
     }
 
     /// Fetch a `dag-cbor` block and deserialise it from its `dag-json` shape.
     pub fn dag_get<T: DeserializeOwned>(&self, cid: &str) -> Result<T> {
-        let parsed = Cid::try_from(cid).with_context(|| format!("invalid CID {cid:?}"))?;
-        let bytes = self
-            .store
-            .get_block(&parsed)
-            .with_context(|| format!("fetching {cid}"))?;
+        let bytes = self.read_block(cid)?;
         let ipld = serde_ipld_dagcbor::from_slice::<ipld_core::ipld::Ipld>(&bytes)
             .map_err(|e| anyhow!("failed to decode DAG-CBOR for {cid}: {e}"))?;
         let json = ipld::ipld_to_json(&ipld);
@@ -104,14 +130,13 @@ impl EmbeddedNode {
 
     /// Fetch content bytes (`cat`), resolving `UnixFS` files.
     pub fn cat_bytes(&self, cid: &str) -> Result<Vec<u8>> {
-        let parsed = Cid::try_from(cid).with_context(|| format!("invalid CID {cid:?}"))?;
-        self.store.cat(&parsed)
+        self.store.cat(&parse_cid(cid)?)
     }
 
     /// Raw block bytes for `cid` regardless of codec (Kubo's `block/get`).
     /// Returns `Ok(None)` when the block is not in the local store.
     pub fn block_bytes(&self, cid: &str) -> Result<Option<Vec<u8>>> {
-        let parsed = Cid::try_from(cid).with_context(|| format!("invalid CID {cid:?}"))?;
+        let parsed = parse_cid(cid)?;
         if !self.store.has_block(&parsed) {
             return Ok(None);
         }
@@ -151,10 +176,7 @@ impl EmbeddedNode {
                 .resolve_ipns(name)
                 .with_context(|| format!("resolving {path}"))?;
             if let Some(value) = value {
-                return Ok(value
-                    .trim_start_matches('/')
-                    .strip_prefix("ipfs/")
-                    .map_or_else(|| value.trim().to_string(), ToString::to_string));
+                return Ok(value_to_cid(&value));
             }
             bail!("IPNS name {name} has no local record");
         }
@@ -219,23 +241,10 @@ mod tests {
     use super::*;
     use serde::{Deserialize, Serialize};
     use std::fs;
-    use std::path::{Path, PathBuf};
-
-    fn temp_root(label: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "ma-embedded-{label}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
+    use std::path::Path;
 
     fn open_node(root: &Path) -> EmbeddedNode {
-        EmbeddedNode::open_with_limits(root, Limits::default()).unwrap()
+        EmbeddedNode::open(root, Limits::default()).unwrap()
     }
 
     fn sequence(node: &EmbeddedNode, name: &str) -> Option<u64> {
@@ -417,7 +426,7 @@ mod tests {
             max_store_block_bytes: 16,
             ..Limits::default()
         };
-        let node = EmbeddedNode::open_with_limits(&root, limits).unwrap();
+        let node = EmbeddedNode::open(&root, limits).unwrap();
         let err = node
             .add_bytes(b"0123456789abcdef0123456789", false)
             .unwrap_err();
@@ -436,7 +445,7 @@ mod tests {
             max_store_bytes: 60,
             ..Limits::default()
         };
-        let node = EmbeddedNode::open_with_limits(&root, limits).unwrap();
+        let node = EmbeddedNode::open(&root, limits).unwrap();
         let pinned = node.dag_put(&serde_json::json!({"v": 0})).unwrap();
         node.pin_add(&pinned).unwrap();
 
@@ -459,7 +468,7 @@ mod tests {
             max_store_bytes: 20,
             ..Limits::default()
         };
-        let node = EmbeddedNode::open_with_limits(&root, limits).unwrap();
+        let node = EmbeddedNode::open(&root, limits).unwrap();
         let err = node.add_bytes(&[1u8; 32], false).unwrap_err();
         assert!(err.to_string().contains("cache quota"), "{err}");
         let _ = fs::remove_dir_all(root);
@@ -472,7 +481,7 @@ mod tests {
             max_store_bytes: 100,
             ..Limits::default()
         };
-        let node = EmbeddedNode::open_with_limits(&root, limits).unwrap();
+        let node = EmbeddedNode::open(&root, limits).unwrap();
         for byte in 0u8..3 {
             let data = vec![byte; 32];
             let cid = node

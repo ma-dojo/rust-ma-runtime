@@ -1157,7 +1157,7 @@ impl Boot {
                 .context("invalid outbox_backoff_attempts in config.yaml")?;
 
         // In embedded mode keep the runtime head pinned so a GC pass cannot
-        // evict it; this also pins a root lazily imported from elsewhere.
+        // evict it.
         if let Some(rc) = root_cid.as_deref() {
             if crate::content::is_embedded() {
                 crate::content::pin_add(&self.config.kubo_rpc_url, rc)

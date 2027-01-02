@@ -35,7 +35,7 @@ pub struct BlockStore {
 }
 
 impl BlockStore {
-    pub fn open_with_limits(root: impl Into<PathBuf>, limits: Limits) -> Result<Self> {
+    pub fn open(root: impl Into<PathBuf>, limits: Limits) -> Result<Self> {
         let root = root.into();
         fs::create_dir_all(root.join("blocks")).with_context(|| {
             format!("creating block directory {}", root.join("blocks").display())
@@ -123,10 +123,13 @@ impl BlockStore {
         bail!("block of {incoming} bytes exceeds the {limit}-byte block store cache quota");
     }
 
-    fn store_block(&self, bytes: &[u8], codec: u64) -> Result<String> {
+    /// Write `bytes` as a block under its sha2-256 multihash, deduplicating
+    /// by content. Returns the multihash; enforces the block-size limit and
+    /// the cache quota.
+    fn write_content(&self, bytes: &[u8]) -> Result<Multihash<64>> {
         if bytes.len() as u64 > self.limits.max_store_block_bytes {
             bail!(
-                "block of {} bytes exceeds the {}-byte store limit",
+                "block of {} bytes exceeds the {}-byte store block limit",
                 bytes.len(),
                 self.limits.max_store_block_bytes
             );
@@ -134,37 +137,23 @@ impl BlockStore {
         let digest = Sha256::digest(bytes);
         let hash = Multihash::<64>::wrap(MULTIHASH_SHA2_256, &digest)
             .map_err(|e| anyhow!("failed to build multihash: {e}"))?;
-        let cid = Cid::new_v1(codec, hash);
         if !self.block_path(&hash).exists() {
             self.ensure_capacity(bytes.len() as u64)?;
             self.write_block_file(&hash, bytes)?;
         }
-        Ok(cid.to_string())
+        Ok(hash)
     }
 
     /// Store `bytes` under a CID with `codec` and return the CID string.
     pub fn put_block(&self, bytes: &[u8], codec: u64) -> Result<String> {
-        self.store_block(bytes, codec)
+        let hash = self.write_content(bytes)?;
+        Ok(Cid::new_v1(codec, hash).to_string())
     }
 
     /// Store a `dag-pb` block with `CIDv0` (sha2-256) and return its CID.
     fn store_dag_pb_v0(&self, block: &[u8]) -> Result<Cid> {
-        if block.len() as u64 > self.limits.max_store_block_bytes {
-            bail!(
-                "UnixFS block of {} bytes exceeds the {}-byte store block limit",
-                block.len(),
-                self.limits.max_store_block_bytes
-            );
-        }
-        let digest = Sha256::digest(block);
-        let hash = Multihash::<64>::wrap(MULTIHASH_SHA2_256, &digest)
-            .map_err(|e| anyhow!("failed to build multihash: {e}"))?;
-        let cid = Cid::new_v0(hash).map_err(|e| anyhow!("failed to build CIDv0: {e}"))?;
-        if !self.block_path(&hash).exists() {
-            self.ensure_capacity(block.len() as u64)?;
-            self.write_block_file(&hash, block)?;
-        }
-        Ok(cid)
+        let hash = self.write_content(block)?;
+        Cid::new_v0(hash).map_err(|e| anyhow!("failed to build CIDv0: {e}"))
     }
 
     /// Store `bytes` as a `UnixFS` file, matching Kubo's default `ipfs add`
@@ -227,10 +216,7 @@ impl BlockStore {
     // ── Pins ────────────────────────────────────────────────────────────────
 
     pub fn pin_add(&self, cid: &str) -> Result<()> {
-        let parsed = Cid::try_from(cid).with_context(|| format!("invalid CID {cid:?}"))?;
-        if !self.has_block(&parsed) {
-            bail!("cannot pin {cid}: block is not in the local block store");
-        }
+        self.require_stored(cid)?;
         let (changed, snapshot) = {
             let mut pins = self.pins.lock().expect("pin lock poisoned");
             let changed = pins.insert(cid.to_string());
@@ -246,10 +232,7 @@ impl BlockStore {
     /// Replace `old` with `new` in the pin set, adding `new` if `old` was not
     /// pinned (matching Kubo's `pin/update` followed by `pin/add`).
     pub fn pin_update(&self, old: &str, new: &str) -> Result<()> {
-        let parsed = Cid::try_from(new).with_context(|| format!("invalid CID {new:?}"))?;
-        if !self.has_block(&parsed) {
-            bail!("cannot pin {new}: block is not in the local block store");
-        }
+        self.require_stored(new)?;
         let (changed, snapshot) = {
             let mut pins = self.pins.lock().expect("pin lock poisoned");
             let changed = pins.remove(old) | pins.insert(new.to_string());
@@ -276,10 +259,7 @@ impl BlockStore {
     /// each revision is a new CID and the previous one should stop being kept
     /// alive.
     pub fn pin_named(&self, name: &str, cid: &str) -> Result<()> {
-        let parsed = Cid::try_from(cid).with_context(|| format!("invalid CID {cid:?}"))?;
-        if !self.has_block(&parsed) {
-            bail!("cannot pin {cid} as {name:?}: block is not in the local block store");
-        }
+        self.require_stored(cid)?;
         let (changed, snapshot) = {
             let mut named = self.named_pins.lock().expect("named-pin lock poisoned");
             let changed = named.get(name).map(String::as_str) != Some(cid);
@@ -293,34 +273,33 @@ impl BlockStore {
         Ok(())
     }
 
+    /// Only blocks that are already stored can be pinned.
+    fn require_stored(&self, cid: &str) -> Result<()> {
+        let parsed = Cid::try_from(cid).with_context(|| format!("invalid CID {cid:?}"))?;
+        if !self.has_block(&parsed) {
+            bail!("cannot pin {cid}: block is not in the local block store");
+        }
+        Ok(())
+    }
+
     /// Remove every block not reachable from a pinned root. Returns the number
     /// of blocks deleted.
     pub fn gc(&self) -> Result<usize> {
         let reachable = self.reachable_from_pins();
-
         let mut removed = 0usize;
-        let blocks_dir = self.root.join("blocks");
-        for shard in fs::read_dir(&blocks_dir).context("reading blocks directory")? {
-            let shard = shard.context("reading block shard")?;
-            if !shard.path().is_dir() {
+        for path in block_paths(&self.root)? {
+            let Some(hex_name) = path.file_name().and_then(|name| name.to_str()) else {
                 continue;
-            }
-            for entry in fs::read_dir(shard.path()).context("reading block shard")? {
-                let entry = entry.context("reading block entry")?;
-                let name = entry.file_name();
-                let Some(hex_name) = name.to_str() else {
-                    continue;
-                };
-                let Ok(raw) = hex::decode(hex_name) else {
-                    continue;
-                };
-                let Ok(hash) = Multihash::<64>::from_bytes(&raw) else {
-                    continue;
-                };
-                if !reachable.contains(&hash) {
-                    fs::remove_file(entry.path()).context("removing unreferenced block")?;
-                    removed += 1;
-                }
+            };
+            let Ok(raw) = hex::decode(hex_name) else {
+                continue;
+            };
+            let Ok(hash) = Multihash::<64>::from_bytes(&raw) else {
+                continue;
+            };
+            if !reachable.contains(&hash) {
+                fs::remove_file(&path).context("removing unreferenced block")?;
+                removed += 1;
             }
         }
         let used = block_dir_bytes(&self.root)?;
@@ -420,11 +399,12 @@ fn child_cids(codec: u64, bytes: &[u8]) -> Vec<Cid> {
     }
 }
 
-fn block_dir_bytes(root: &Path) -> Result<u64> {
-    let mut total = 0u64;
+/// Every block file under `blocks/`, shard directories flattened.
+fn block_paths(root: &Path) -> Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
     let blocks_dir = root.join("blocks");
     if !blocks_dir.is_dir() {
-        return Ok(0);
+        return Ok(paths);
     }
     for shard in fs::read_dir(&blocks_dir).context("reading blocks directory")? {
         let shard = shard.context("reading block shard")?;
@@ -432,9 +412,16 @@ fn block_dir_bytes(root: &Path) -> Result<u64> {
             continue;
         }
         for entry in fs::read_dir(shard.path()).context("reading block shard")? {
-            let entry = entry.context("reading block entry")?;
-            total = total.saturating_add(entry.metadata().map_or(0, |meta| meta.len()));
+            paths.push(entry.context("reading block entry")?.path());
         }
+    }
+    Ok(paths)
+}
+
+fn block_dir_bytes(root: &Path) -> Result<u64> {
+    let mut total = 0u64;
+    for path in block_paths(root)? {
+        total = total.saturating_add(fs::metadata(&path).map_or(0, |meta| meta.len()));
     }
     Ok(total)
 }
@@ -506,24 +493,12 @@ fn write_named_pin_file(root: &Path, named: &BTreeMap<String, String>) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn temp_root(label: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "ma-embedded-store-{label}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
+    use crate::embedded::temp_root;
 
     #[test]
     fn put_and_get_dag_cbor_round_trip() {
         let root = temp_root("roundtrip");
-        let store = BlockStore::open_with_limits(&root, Limits::default()).unwrap();
+        let store = BlockStore::open(&root, Limits::default()).unwrap();
         let bytes = b"\xa0";
         let cid = store.put_block(bytes, CODEC_DAG_CBOR).unwrap();
         assert!(cid.starts_with("bafyrei"));
@@ -535,7 +510,7 @@ mod tests {
     #[test]
     fn identical_content_has_identical_cid() {
         let root = temp_root("dedupe");
-        let store = BlockStore::open_with_limits(&root, Limits::default()).unwrap();
+        let store = BlockStore::open(&root, Limits::default()).unwrap();
         let a = store.put_block(b"same", CODEC_DAG_CBOR).unwrap();
         let b = store.put_unixfs_file(b"same").unwrap();
         let c = store.put_unixfs_file(b"same").unwrap();

@@ -212,7 +212,7 @@ pub async fn do_publish_own_document(
     document.validate().context("validate own DID document")?;
     document.verify().context("verify own DID document proof")?;
     if let Some(node) = crate::content::embedded() {
-        return publish_document_embedded(node, &doc_cbor, &ipns_secret_key, ipns_publish);
+        return publish_own_document_embedded(node, &doc_cbor, &ipns_secret_key, ipns_publish);
     }
     let publisher = IpfsDidPublisher::new(&kubo_url)?;
     publisher.wait_until_ready(10).await?;
@@ -281,27 +281,38 @@ fn ipns_key_array(key: &[u8]) -> Result<[u8; 32]> {
         .map_err(|_| anyhow!("IPNS secret key must be 32 bytes, got {}", key.len()))
 }
 
-/// Embedded-node equivalent of the Kubo DID publish: store the already-signed
-/// DAG-CBOR document, pin it, and point the DID's IPNS name at it.
-fn publish_document_embedded(
+/// Store a signed DAG-CBOR DID document, publish it to the DID's IPNS name and
+/// pin it under `did:<ipns>`. Returns the document CID and the pin result, so
+/// callers can decide how loudly a pin failure is reported.
+fn publish_did_embedded(
+    node: &crate::embedded::EmbeddedNode,
+    document_bytes: &[u8],
+    ipns_key: [u8; 32],
+    lifetime_hours: u64,
+) -> Result<(String, Result<()>)> {
+    let cid = node
+        .dag_put_cbor(document_bytes)
+        .context("embedded DID document store failed")?;
+    node.ipns_publish(&ipns_key, &cid, lifetime_hours, None)
+        .context("embedded DID name publish failed")?;
+    let ipns_name =
+        ma_core::ipns_from_secret(ipns_key).context("failed to derive the DID's IPNS name")?;
+    let pin_result = node.pin_named(&format!("did:{ipns_name}"), &cid);
+    Ok((cid, pin_result))
+}
+
+/// Embedded-node equivalent of the Kubo own-DID publish.
+fn publish_own_document_embedded(
     node: &crate::embedded::EmbeddedNode,
     doc_cbor: &[u8],
     ipns_secret_key: &Zeroizing<Vec<u8>>,
     ipns_publish: IpnsPublishSettings,
 ) -> Result<()> {
     let key = ipns_key_array(ipns_secret_key.as_slice())?;
-    let cid = node
-        .dag_put_cbor(doc_cbor)
-        .context("embedded DID document store failed")?;
-    let name = format!(
-        "did:{}",
-        ma_core::ipns_from_secret(key).context("failed to derive the DID's IPNS name")?
-    );
-    if let Err(error) = node.pin_named(&name, &cid) {
-        warn!(cid = %cid, error = %error, %name, "embedded DID document pin failed");
+    let (cid, pin_result) = publish_did_embedded(node, doc_cbor, key, ipns_publish.lifetime_hours)?;
+    if let Err(error) = pin_result {
+        warn!(cid = %cid, error = %error, "embedded DID document pin failed");
     }
-    node.ipns_publish(&key, &cid, ipns_publish.lifetime_hours, None)
-        .context("embedded DID name publish failed")?;
     Ok(())
 }
 
@@ -375,17 +386,8 @@ pub async fn resolve_runtime_root_cid_by_ipns_id(
     ipns_id: &str,
 ) -> Result<Option<String>> {
     if crate::content::is_embedded() {
-        let Some(value) = crate::content::resolve_ipns_value(kubo_url, ipns_id)
-            .await
-            .context("resolving runtime root CID from embedded IPNS")?
-        else {
-            return Ok(None);
-        };
-        let cid = value
-            .trim()
-            .strip_prefix("/ipfs/")
-            .map_or_else(|| value.trim().to_string(), ToString::to_string);
-        return Ok((!cid.is_empty()).then_some(cid));
+        return crate::content::resolve_ipns_cid(ipns_id)
+            .context("resolving runtime root CID from embedded IPNS");
     }
     let key_id = list_keys(kubo_url).await?.into_iter().find_map(|(_, id)| {
         if id == ipns_id {
@@ -486,7 +488,7 @@ async fn dag_put_cbor(kubo_url: &str, data: &[u8], pin: bool) -> Result<String> 
         .mime_str("application/octet-stream")?;
     let form = multipart::Form::new().part("file", part);
 
-    let body = crate::content::client()
+    let body = crate::kubo::client()
         .post(url)
         .query(&[
             ("store-codec", "dag-cbor"),
@@ -579,7 +581,7 @@ fn build_ipns_publish_client(timeout_secs: u64) -> reqwest::Client {
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(timeout_secs))
         .build()
-        .unwrap_or_else(|_| crate::content::client().clone())
+        .unwrap_or_else(|_| crate::kubo::client().clone())
 }
 
 async fn resolve_ipns_path(kubo_url: &str, key_id: &str) -> Result<Option<String>> {
@@ -634,7 +636,7 @@ async fn list_keys(kubo_url: &str) -> Result<Vec<(String, String)>> {
     let base = kubo_url.trim_end_matches('/');
     let url = format!("{base}/api/v0/key/list");
 
-    let body = crate::content::client()
+    let body = crate::kubo::client()
         .post(url)
         .send()
         .await?
@@ -677,7 +679,7 @@ async fn import_key(kubo_url: &str, key_name: &str, key_bytes: Vec<u8>) -> Resul
         .mime_str("application/octet-stream")?;
     let form = multipart::Form::new().part("file", part);
 
-    let body = crate::content::client()
+    let body = crate::kubo::client()
         .post(url)
         .query(&[
             ("arg", key_name),
@@ -1006,14 +1008,12 @@ async fn store_and_publish_did_document(
 ) -> Result<(String, Result<()>)> {
     if let Some(node) = crate::content::embedded() {
         let key_bytes = ipns_key_array(key.as_slice())?;
-        let cid = node
-            .dag_put_cbor(document_bytes)
-            .context("embedded DID document store failed")?;
-        node.ipns_publish(&key_bytes, &cid, ctx.ipns_publish.lifetime_hours, None)
-            .context("embedded DID name publish failed")?;
-        let name = format!("did:{}", document_did.ipns);
-        let pin_result = node.pin_named(&name, &cid);
-        return Ok((cid, pin_result));
+        return publish_did_embedded(
+            node,
+            document_bytes,
+            key_bytes,
+            ctx.ipns_publish.lifetime_hours,
+        );
     }
     let key_name = ma_core::ipfs::ipns_key_name_for_document(document);
     ensure_kubo_ipns_key(ctx.kubo_rpc_url, &key_name, &document_did.ipns, key).await?;

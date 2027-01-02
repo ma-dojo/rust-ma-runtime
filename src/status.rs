@@ -455,7 +455,7 @@ async fn handle_gateway_path(
     }
 
     let kubo_rpc_url = state.stats.read().await.kubo_rpc_url.clone();
-    match kubo_gateway_bytes(&kubo_rpc_url, &format!("/{namespace}/{path}")).await {
+    match gateway_bytes(&kubo_rpc_url, &format!("/{namespace}/{path}")).await {
         Ok(Some(bytes)) => (
             StatusCode::OK,
             [
@@ -518,12 +518,12 @@ async fn serve_operator_path(state: StatusState, path: &str) -> axum::response::
 
 /// Fetch bytes for an `/ipfs/…` or `/ipns/…` gateway path.
 ///
-/// Kubo's `cat` streams `UnixFS` file content but refuses non-`UnixFS` nodes
-/// (DAG-CBOR manifests and DID documents fail with `unknown node type`). When
-/// `cat` yields no content for a root path — no subpath after the namespace —
-/// fall back to resolving the path to a CID and reading its raw block, the
-/// same way `/ipld/{*path}` does.
-async fn kubo_gateway_bytes(kubo_url: &str, ipfs_path: &str) -> anyhow::Result<Option<Vec<u8>>> {
+/// The Kubo backend's `cat` streams `UnixFS` file content but refuses
+/// non-`UnixFS` nodes (DAG-CBOR manifests and DID documents fail with
+/// `unknown node type`). When `cat` yields no content for a root path — no
+/// subpath after the namespace — fall back to resolving the path to a CID and
+/// reading its raw block, the same way `/ipld/{*path}` does.
+async fn gateway_bytes(kubo_url: &str, ipfs_path: &str) -> anyhow::Result<Option<Vec<u8>>> {
     let has_subpath = ipfs_path
         .strip_prefix("/ipfs/")
         .or_else(|| ipfs_path.strip_prefix("/ipns/"))
@@ -802,7 +802,7 @@ pub async fn bootstrap_minimal_manifest(
 #[cfg(test)]
 mod tests {
     use super::{
-        default_config_string, kubo_gateway_bytes, normalize_operator_source, operator_asset_path,
+        default_config_string, gateway_bytes, normalize_operator_source, operator_asset_path,
         operator_source_trust_notice, OPERATOR_CONFIG_KEY,
     };
     use crate::crud::config::DEFAULT_OPERATOR_SOURCE;
@@ -882,7 +882,7 @@ mod tests {
         kubo.reject_cat(&cid).await;
         let path = format!("/ipfs/{cid}");
 
-        let fetched = kubo_gateway_bytes(kubo.url(), &path)
+        let fetched = gateway_bytes(kubo.url(), &path)
             .await
             .expect("gateway fetch should succeed")
             .expect("block should exist");

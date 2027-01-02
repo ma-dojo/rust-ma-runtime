@@ -195,26 +195,22 @@ mod tests {
             data: Some(parent_unixfs.encode_to_vec()),
             links: vec![
                 PbLink {
-                    hash: Some(first.clone()),
+                    hash: Some(b"child-0".to_vec()),
                     name: Some(String::new()),
                     tsize: Some(first.len() as u64),
                 },
                 PbLink {
-                    hash: Some(second.clone()),
+                    hash: Some(b"child-1".to_vec()),
                     name: Some(String::new()),
                     tsize: Some(second.len() as u64),
                 },
             ],
         };
         let block = parent.encode_to_vec();
-        let out = read_file(&block, &mut |hash| {
-            if hash == first.as_slice() {
-                read_file(&first, &mut |_| bail!("leaf"))
-            } else if hash == second.as_slice() {
-                read_file(&second, &mut |_| bail!("leaf"))
-            } else {
-                bail!("unexpected child")
-            }
+        let out = read_file(&block, &mut |hash| match hash {
+            b"child-0" => read_file(&first, &mut |_| bail!("leaf")),
+            b"child-1" => read_file(&second, &mut |_| bail!("leaf")),
+            _ => bail!("unexpected child"),
         })
         .unwrap();
         assert_eq!(out, b"hello world");

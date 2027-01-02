@@ -1,15 +1,14 @@
 //! Resource limits for the embedded node.
 //!
-//! The embedded node is a *peer with its own data*, not an open IPFS host: the
-//! swarm runs the Kademlia DHT in client mode unless `dht_server` is enabled,
-//! answers Bitswap wants only for blocks reachable from its own pinned roots,
-//! and bounds every piece of work it does for remote peers. The byte limits
-//! here are **per block**, never per piece of content: files (behaviour wasm,
-//! scheme sources) are chunked into 256 KiB `UnixFS` blocks, so a 14 MiB module
-//! is ~56 small blocks plus a root and no limit caps content size.
+//! The embedded node is a *peer with its own data*, not an open IPFS host:
+//! `dht_server` is off by default (the Kademlia DHT participates as a client
+//! that only publishes its own records), and only blocks reachable from the
+//! node's own pinned roots are offered to peers. The byte limits here are
+//! **per block**, never per piece of content: files (behaviour wasm, scheme
+//! sources) are chunked into 256 KiB `UnixFS` blocks, so a 14 MiB module is
+//! ~56 small blocks plus a root and no limit caps content size.
 
-/// Storage limits. Serving-rate limits (Bitswap and DHT) arrive with the
-/// swarm that enforces them.
+/// Storage limits enforced by the block store.
 #[derive(Clone, Debug)]
 pub struct Limits {
     /// Quota for cached (unpinned) blocks on disk. Pinned content is the

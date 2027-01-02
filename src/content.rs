@@ -1,12 +1,10 @@
 //! Content backend facade.
 //!
-//! Every content operation in the runtime goes through this module. When an
-//! embedded node has been installed at startup (`embedded` backend) the
-//! operation runs in-process against [`EmbeddedNode`]; otherwise it is proxied
-//! to the Kubo RPC API at `kubo_rpc_url` exactly as before.
-//!
-//! The function signatures keep the `kubo_url: &str` parameter so call sites
-//! stay identical between backends; in embedded mode the URL is ignored.
+//! Every content operation in the runtime goes through this module. With the
+//! `embedded` backend (the default) it runs in-process against
+//! [`EmbeddedNode`]; with `kubo` it is proxied to the Kubo RPC API at
+//! `kubo_rpc_url`. Function signatures keep the `kubo_url` parameter so call
+//! sites are identical for both backends; embedded mode ignores it.
 
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -20,7 +18,7 @@ use noyalib::compat::serde_yaml;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
-use crate::embedded::{EmbeddedNode, Limits};
+use crate::embedded::{value_to_cid, EmbeddedNode, Limits};
 use crate::startup::get_u64_setting;
 
 static EMBEDDED: OnceLock<Arc<EmbeddedNode>> = OnceLock::new();
@@ -45,7 +43,7 @@ pub fn backend_name() -> &'static str {
 }
 
 /// Install the process-wide embedded node. Only callable once.
-pub fn install_embedded(node: Arc<EmbeddedNode>) -> Result<()> {
+fn install_embedded(node: Arc<EmbeddedNode>) -> Result<()> {
     EMBEDDED
         .set(node)
         .map_err(|_| anyhow!("embedded content node already installed"))
@@ -71,7 +69,7 @@ pub fn install_backend_from_config(config: &Config) -> Result<()> {
     let dir = embedded_data_dir(config)?;
     let limits = limits_from_config(config);
     let node = Arc::new(
-        EmbeddedNode::open_with_limits(&dir, limits)
+        EmbeddedNode::open(&dir, limits)
             .with_context(|| format!("opening embedded content node at {}", dir.display()))?,
     );
     tracing::debug!(
@@ -125,9 +123,6 @@ fn embedded_data_dir(config: &Config) -> Result<PathBuf> {
     bail!("cannot determine embedded data directory: set embedded_data_dir in config.yaml")
 }
 
-/// Shared HTTP client, re-exported for the Kubo-only call sites that remain.
-pub use crate::kubo::client;
-
 /// Waits for the content backend to become reachable.
 pub async fn wait_until_ready(kubo_url: &str, attempts: u32) -> Result<()> {
     if is_embedded() {
@@ -138,15 +133,14 @@ pub async fn wait_until_ready(kubo_url: &str, attempts: u32) -> Result<()> {
     publisher.wait_until_ready(attempts).await
 }
 
-/// Resolve an IPNS name to its value path. In embedded mode this reads the
-/// node's own local records only; the Kubo backend uses `name/resolve`.
-pub async fn resolve_ipns_value(kubo_url: &str, name: &str) -> Result<Option<String>> {
-    if let Some(node) = embedded() {
-        return node.resolve_ipns(name);
-    }
-    crate::kubo::name_resolve(kubo_url, &format!("/ipns/{name}")).await
+/// Resolve an IPNS name to the CID it points at, using the embedded node's
+/// local records. Returns `None` when no local record exists.
+pub fn resolve_ipns_cid(name: &str) -> Result<Option<String>> {
+    let node = embedded().ok_or_else(|| anyhow!("embedded content node is not installed"))?;
+    Ok(node.resolve_ipns(name)?.map(|value| value_to_cid(&value)))
 }
 
+/// Store a serialisable value as a canonical `dag-cbor` block.
 pub async fn dag_put<T: Serialize + Sync>(kubo_url: &str, value: &T) -> Result<String> {
     match embedded() {
         Some(node) => node.dag_put(value),
@@ -154,6 +148,7 @@ pub async fn dag_put<T: Serialize + Sync>(kubo_url: &str, value: &T) -> Result<S
     }
 }
 
+/// Fetch a `dag-cbor` block and deserialise it from its `dag-json` shape.
 pub async fn dag_get<T: DeserializeOwned>(kubo_url: &str, cid: &str) -> Result<T> {
     match embedded() {
         Some(node) => node.dag_get(cid),
@@ -161,6 +156,7 @@ pub async fn dag_get<T: DeserializeOwned>(kubo_url: &str, cid: &str) -> Result<T
     }
 }
 
+/// Resolve an `/ipfs/<cid>`, `/ipns/<name>` or bare-CID path to a CID.
 pub async fn dag_resolve(kubo_url: &str, path: &str) -> Result<String> {
     match embedded() {
         Some(node) => node.resolve_path(path),
@@ -168,6 +164,7 @@ pub async fn dag_resolve(kubo_url: &str, path: &str) -> Result<String> {
     }
 }
 
+/// Fetch content bytes (`cat`), resolving `UnixFS` files.
 pub async fn cat_bytes(kubo_url: &str, cid: &str) -> Result<Vec<u8>> {
     match embedded() {
         Some(node) => node.cat_bytes(cid),
@@ -175,6 +172,7 @@ pub async fn cat_bytes(kubo_url: &str, cid: &str) -> Result<Vec<u8>> {
     }
 }
 
+/// Pin `cid` as a recursive root.
 pub async fn pin_add(kubo_url: &str, cid: &str) -> Result<()> {
     match embedded() {
         Some(node) => node.pin_add(cid),
@@ -182,6 +180,8 @@ pub async fn pin_add(kubo_url: &str, cid: &str) -> Result<()> {
     }
 }
 
+/// Move a recursive pin from `old_cid` to `new_cid`, adding `new_cid` when
+/// `old_cid` was not pinned.
 pub async fn pin_update(kubo_url: &str, old_cid: &str, new_cid: &str) -> Result<()> {
     match embedded() {
         Some(node) => node.pin_update(old_cid, new_cid),
@@ -189,6 +189,7 @@ pub async fn pin_update(kubo_url: &str, old_cid: &str, new_cid: &str) -> Result<
     }
 }
 
+/// Add raw bytes as a `UnixFS` file without creating a pin.
 pub async fn ipfs_add_bytes_unpinned(kubo_url: &str, data: Vec<u8>) -> Result<String> {
     match embedded() {
         Some(node) => node.add_bytes(&data, false),
@@ -207,7 +208,7 @@ pub async fn cat_ipfs_path(kubo_url: &str, ipfs_path: &str) -> Result<Option<Vec
         return Ok(node.cat_bytes(&cid).ok());
     }
     let base = kubo_url.trim_end_matches('/');
-    let response = client()
+    let response = crate::kubo::client()
         .post(format!("{base}/api/v0/cat"))
         .query(&[("arg", ipfs_path)])
         .send()
@@ -277,49 +278,35 @@ impl DidResolver {
     }
 }
 
-fn embedded_resolve_error(did_key: String, error: &anyhow::Error) -> ma_core::Error {
-    ma_core::Error::Resolution {
-        did: did_key,
-        detail: format!("{error:#}"),
-    }
-}
-
 fn resolve_did_embedded(node: &EmbeddedNode, did: &str) -> ma_core::Result<Document> {
     let parsed = Did::try_from(did).map_err(ma_core::Error::Validation)?;
     let did_key = parsed.base_id();
+    let resolution_error = |error: anyhow::Error| ma_core::Error::Resolution {
+        did: did_key.clone(),
+        detail: format!("{error:#}"),
+    };
     let value = node
         .resolve_ipns(&parsed.ipns)
-        .map_err(|error| embedded_resolve_error(did_key.clone(), &error))?;
-    let Some(value) = value else {
-        return Err(embedded_resolve_error(
-            did_key,
-            &anyhow!("IPNS name {} has no local record", parsed.ipns),
-        ));
-    };
-    let trimmed = value.trim();
-    let cid = trimmed
-        .strip_prefix("/ipfs/")
-        .map_or_else(|| trimmed.to_string(), ToString::to_string);
-    let document: Document = node
-        .dag_get_cbor(&cid)
-        .map_err(|error| embedded_resolve_error(did_key.clone(), &error))?;
+        .map_err(resolution_error)?
+        .ok_or_else(|| {
+            resolution_error(anyhow!("IPNS name {} has no local record", parsed.ipns))
+        })?;
+    let cid = value_to_cid(&value);
+    let document: Document = node.dag_get_cbor(&cid).map_err(resolution_error)?;
     document
         .validate()
-        .map_err(|error| embedded_resolve_error(did_key.clone(), &anyhow!("{error}")))?;
+        .map_err(|error| resolution_error(anyhow!("{error}")))?;
     document
         .verify()
-        .map_err(|error| embedded_resolve_error(did_key.clone(), &anyhow!("{error}")))?;
+        .map_err(|error| resolution_error(anyhow!("{error}")))?;
     let doc_did = Did::try_from(document.id.as_str())
-        .map_err(|error| embedded_resolve_error(did_key.clone(), &anyhow!("{error}")))?;
+        .map_err(|error| resolution_error(anyhow!("{error}")))?;
     if doc_did.ipns != parsed.ipns {
-        return Err(embedded_resolve_error(
-            did_key,
-            &anyhow!(
-                "DID document IPNS mismatch: expected {} but document id is {}",
-                parsed.base_id(),
-                document.id
-            ),
-        ));
+        return Err(resolution_error(anyhow!(
+            "DID document IPNS mismatch: expected {} but document id is {}",
+            parsed.base_id(),
+            document.id
+        )));
     }
     Ok(document)
 }
