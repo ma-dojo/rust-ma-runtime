@@ -311,13 +311,6 @@ pub fn validity_after_now(lifetime_hours: u64) -> OffsetDateTime {
     OffsetDateTime::now_utc() + Duration::hours(lifetime_hours.max(1).try_into().unwrap_or(1))
 }
 
-/// Whether `candidate` should replace `current` (both verified records).
-#[allow(dead_code)] // used by the embedded network layer when merging DHT answers
-pub fn is_newer(candidate: &VerifiedIpnsRecord, current: &VerifiedIpnsRecord) -> bool {
-    candidate.sequence > current.sequence
-        || (candidate.sequence == current.sequence && candidate.validity < current.validity)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -429,22 +422,5 @@ mod tests {
         )
         .unwrap();
         assert!(verify_record(&name_bytes, &bytes, now()).is_err());
-    }
-
-    #[test]
-    fn newer_record_wins() {
-        let a = VerifiedIpnsRecord {
-            value: "/ipfs/a".into(),
-            validity: "2030-01-01T00:00:00Z".into(),
-            validity_type: 0,
-            sequence: 1,
-            ttl: 0,
-        };
-        let b = VerifiedIpnsRecord {
-            sequence: 2,
-            ..a.clone()
-        };
-        assert!(is_newer(&b, &a));
-        assert!(!is_newer(&a, &b));
     }
 }

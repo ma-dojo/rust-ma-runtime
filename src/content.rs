@@ -21,7 +21,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 
 use crate::embedded::{EmbeddedNode, Limits};
-use crate::startup::{get_bool_setting, get_u64_setting};
+use crate::startup::get_u64_setting;
 
 static EMBEDDED: OnceLock<Arc<EmbeddedNode>> = OnceLock::new();
 
@@ -78,11 +78,6 @@ fn limits_from_config(config: &Config) -> Limits {
     let mut limits = Limits::default();
     limits.max_store_bytes =
         get_u64_setting(config, "embedded_max_store_bytes", limits.max_store_bytes);
-    limits.serve_pinned_only = get_bool_setting(
-        config,
-        "embedded_serve_pinned_only",
-        limits.serve_pinned_only,
-    );
     let mode = config
         .extra
         .get("embedded_dht_mode")
@@ -134,49 +129,49 @@ pub async fn wait_until_ready(kubo_url: &str, attempts: u32) -> Result<()> {
 
 pub async fn dag_put<T: Serialize + Sync>(kubo_url: &str, value: &T) -> Result<String> {
     match embedded() {
-        Some(node) => node.dag_put(value).await,
+        Some(node) => node.dag_put(value),
         None => crate::kubo::dag_put(kubo_url, value).await,
     }
 }
 
 pub async fn dag_get<T: DeserializeOwned>(kubo_url: &str, cid: &str) -> Result<T> {
     match embedded() {
-        Some(node) => node.dag_get(cid).await,
+        Some(node) => node.dag_get(cid),
         None => crate::kubo::dag_get(kubo_url, cid).await,
     }
 }
 
 pub async fn dag_resolve(kubo_url: &str, path: &str) -> Result<String> {
     match embedded() {
-        Some(node) => node.resolve_path(path).await,
+        Some(node) => node.resolve_path(path),
         None => crate::kubo::dag_resolve(kubo_url, path).await,
     }
 }
 
 pub async fn cat_bytes(kubo_url: &str, cid: &str) -> Result<Vec<u8>> {
     match embedded() {
-        Some(node) => node.cat_bytes(cid).await,
+        Some(node) => node.cat_bytes(cid),
         None => crate::kubo::cat_bytes(kubo_url, cid).await,
     }
 }
 
 pub async fn pin_add(kubo_url: &str, cid: &str) -> Result<()> {
     match embedded() {
-        Some(node) => node.pin_add(cid).await,
+        Some(node) => node.pin_add(cid),
         None => crate::kubo::pin_add(kubo_url, cid).await,
     }
 }
 
 pub async fn pin_update(kubo_url: &str, old_cid: &str, new_cid: &str) -> Result<()> {
     match embedded() {
-        Some(node) => node.pin_update(old_cid, new_cid).await,
+        Some(node) => node.pin_update(old_cid, new_cid),
         None => crate::kubo::pin_update(kubo_url, old_cid, new_cid).await,
     }
 }
 
 pub async fn ipfs_add_bytes_unpinned(kubo_url: &str, data: Vec<u8>) -> Result<String> {
     match embedded() {
-        Some(node) => node.add_bytes(data, false).await,
+        Some(node) => node.add_bytes(&data, false),
         None => crate::kubo::ipfs_add_bytes_unpinned(kubo_url, data).await,
     }
 }
@@ -234,17 +229,15 @@ fn embedded_resolve_error(did_key: String, error: &anyhow::Error) -> ma_core::Er
     }
 }
 
-async fn resolve_did_embedded(node: &EmbeddedNode, did: &str) -> ma_core::Result<Document> {
+fn resolve_did_embedded(node: &EmbeddedNode, did: &str) -> ma_core::Result<Document> {
     let parsed = Did::try_from(did).map_err(ma_core::Error::Validation)?;
     let did_key = parsed.base_id();
     let ipns_path = format!("/ipns/{}", parsed.ipns);
     let cid = node
         .resolve_path(&ipns_path)
-        .await
         .map_err(|error| embedded_resolve_error(did_key.clone(), &error))?;
     let document: Document = node
         .dag_get_cbor(&cid)
-        .await
         .map_err(|error| embedded_resolve_error(did_key.clone(), &error))?;
     document
         .validate()
@@ -271,7 +264,7 @@ async fn resolve_did_embedded(node: &EmbeddedNode, did: &str) -> ma_core::Result
 impl DidDocumentResolver for DidResolver {
     async fn resolve(&self, did: &str) -> ma_core::Result<Document> {
         match &self.inner {
-            ResolverInner::Embedded(node) => resolve_did_embedded(node, did).await,
+            ResolverInner::Embedded(node) => resolve_did_embedded(node, did),
             ResolverInner::Kubo(kubo) => kubo.resolve(did).await,
         }
     }
@@ -301,12 +294,12 @@ impl IpnsPathResolver for DidResolver {
                         detail: "expected a non-empty /ipns/<name> path".to_string(),
                     });
                 }
-                let cid = node.resolve_path(path).await.map_err(|error| {
-                    ma_core::Error::IpnsResolution {
-                        path: path.to_string(),
-                        detail: format!("{error:#}"),
-                    }
-                })?;
+                let cid =
+                    node.resolve_path(path)
+                        .map_err(|error| ma_core::Error::IpnsResolution {
+                            path: path.to_string(),
+                            detail: format!("{error:#}"),
+                        })?;
                 Ok(format!("/ipfs/{cid}"))
             }
             ResolverInner::Kubo(kubo) => kubo.resolve_ipns_path(path).await,

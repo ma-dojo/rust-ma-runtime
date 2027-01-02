@@ -212,7 +212,7 @@ pub async fn do_publish_own_document(
     document.validate().context("validate own DID document")?;
     document.verify().context("verify own DID document proof")?;
     if let Some(node) = crate::content::embedded() {
-        return publish_document_embedded(node, &doc_cbor, &ipns_secret_key, ipns_publish).await;
+        return publish_document_embedded(node, &doc_cbor, &ipns_secret_key, ipns_publish);
     }
     let publisher = IpfsDidPublisher::new(&kubo_url)?;
     publisher.wait_until_ready(10).await?;
@@ -283,7 +283,7 @@ fn ipns_key_array(key: &[u8]) -> Result<[u8; 32]> {
 
 /// Embedded-node equivalent of the Kubo DID publish: store the already-signed
 /// DAG-CBOR document, pin it, and point the DID's IPNS name at it.
-async fn publish_document_embedded(
+fn publish_document_embedded(
     node: &crate::embedded::EmbeddedNode,
     doc_cbor: &[u8],
     ipns_secret_key: &Zeroizing<Vec<u8>>,
@@ -292,13 +292,11 @@ async fn publish_document_embedded(
     let key = ipns_key_array(ipns_secret_key.as_slice())?;
     let cid = node
         .dag_put_cbor(doc_cbor)
-        .await
         .context("embedded DID document store failed")?;
-    if let Err(error) = node.pin_add(&cid).await {
+    if let Err(error) = node.pin_add(&cid) {
         warn!(cid = %cid, error = %error, "embedded DID document pin failed");
     }
     node.ipns_publish(&key, &cid, ipns_publish.lifetime_hours, None)
-        .await
         .context("embedded DID name publish failed")?;
     Ok(())
 }
@@ -375,7 +373,6 @@ pub async fn resolve_runtime_root_cid_by_ipns_id(
     if let Some(node) = crate::content::embedded() {
         let Some(value) = node
             .resolve_ipns(ipns_id)
-            .await
             .context("resolving runtime root CID from embedded IPNS")?
         else {
             return Ok(None);
@@ -414,14 +411,12 @@ pub async fn publish_runtime_root_cid(
     ipns_publish: IpnsPublishSettings,
 ) -> Result<String> {
     if let Some(node) = crate::content::embedded() {
-        return node
-            .ipns_publish(
-                runtime_ipns_key,
-                root_cid,
-                ipns_publish.lifetime_hours,
-                None,
-            )
-            .await;
+        return node.ipns_publish(
+            runtime_ipns_key,
+            root_cid,
+            ipns_publish.lifetime_hours,
+            None,
+        );
     }
     let runtime_ipns_id =
         ipns_from_secret(*runtime_ipns_key).context("failed to derive runtime IPNS id")?;
@@ -1043,14 +1038,12 @@ async fn store_and_publish_did_document(
         let key_bytes = ipns_key_array(key.as_slice())?;
         let cid = node
             .dag_put_cbor(document_bytes)
-            .await
             .context("embedded DID document store failed")?;
         node.ipns_publish(&key_bytes, &cid, ctx.ipns_publish.lifetime_hours, None)
-            .await
             .context("embedded DID name publish failed")?;
         let pin_result = match old_cid {
-            Some(old) if old != cid => node.pin_update(old, &cid).await,
-            _ => node.pin_add(&cid).await,
+            Some(old) if old != cid => node.pin_update(old, &cid),
+            _ => node.pin_add(&cid),
         };
         return Ok((cid, pin_result));
     }

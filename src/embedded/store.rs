@@ -33,12 +33,6 @@ pub struct BlockStore {
 }
 
 impl BlockStore {
-    /// Open a store with the default [`Limits`].
-    #[allow(dead_code)] // used by the embedded network layer and tests
-    pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
-        Self::open_with_limits(root, Limits::default())
-    }
-
     pub fn open_with_limits(root: impl Into<PathBuf>, limits: Limits) -> Result<Self> {
         let root = root.into();
         fs::create_dir_all(root.join("blocks")).with_context(|| {
@@ -186,21 +180,6 @@ impl BlockStore {
 
     pub fn has_block(&self, cid: &Cid) -> bool {
         self.block_path(cid.hash()).exists()
-    }
-
-    /// Whether this block may be served to a remote peer.
-    ///
-    /// With the default `serve_pinned_only` policy only blocks reachable from
-    /// a pinned root are served; anything merely cached is not offered.
-    #[allow(dead_code)] // enforced by the embedded network layer
-    pub fn is_servable(&self, cid: &Cid) -> bool {
-        if !self.has_block(cid) {
-            return false;
-        }
-        if !self.limits.serve_pinned_only {
-            return true;
-        }
-        self.reachable_from_pins().contains(cid.hash())
     }
 
     pub fn get_block(&self, cid: &Cid) -> Result<Vec<u8>> {
@@ -452,7 +431,7 @@ mod tests {
     #[test]
     fn put_and_get_dag_cbor_round_trip() {
         let root = temp_root("roundtrip");
-        let store = BlockStore::open(&root).unwrap();
+        let store = BlockStore::open_with_limits(&root, Limits::default()).unwrap();
         let bytes = b"\xa0";
         let cid = store.put_block(bytes, CODEC_DAG_CBOR).unwrap();
         assert!(cid.starts_with("bafyrei"));
@@ -464,7 +443,7 @@ mod tests {
     #[test]
     fn identical_content_has_identical_cid() {
         let root = temp_root("dedupe");
-        let store = BlockStore::open(&root).unwrap();
+        let store = BlockStore::open_with_limits(&root, Limits::default()).unwrap();
         let a = store.put_block(b"same", CODEC_DAG_CBOR).unwrap();
         let b = store.put_unixfs_file(b"same").unwrap();
         let c = store.put_unixfs_file(b"same").unwrap();

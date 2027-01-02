@@ -28,17 +28,8 @@ pub struct EmbeddedNode {
     store: BlockStore,
 }
 
-// The public API is async to mirror the Kubo-backed content surface, so both
-// backends can sit behind one trait without changing call sites.
-#[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
 impl EmbeddedNode {
-    /// Open (or create) a node rooted at `root` with the default [`Limits`].
-    #[allow(dead_code)] // used by tests and the embedded network layer
-    pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
-        Self::open_with_limits(root, Limits::default())
-    }
-
-    /// Open (or create) a node rooted at `root` with explicit [`Limits`].
+    /// Open (or create) a node rooted at `root`.
     pub fn open_with_limits(root: impl Into<PathBuf>, limits: Limits) -> Result<Self> {
         Ok(Self {
             store: BlockStore::open_with_limits(root, limits)?,
@@ -55,18 +46,12 @@ impl EmbeddedNode {
         self.store.limits()
     }
 
-    /// Whether `cid` may be served to a remote peer.
-    #[allow(dead_code)] // enforced by the embedded network layer
-    pub fn is_servable(&self, cid: &str) -> bool {
-        Cid::try_from(cid).is_ok_and(|cid| self.store.is_servable(&cid))
-    }
-
     /// Store a serialisable value as a canonical `dag-cbor` block.
     ///
     /// Mirrors Kubo's `dag/put` with `input-codec=dag-json`: the value is
     /// serialised through `serde_json` first, so `{"/": "<cid>"}` maps become
     /// IPLD links and the resulting CID matches what Kubo would produce.
-    pub async fn dag_put<T: Serialize + Sync>(&self, value: &T) -> Result<String> {
+    pub fn dag_put<T: Serialize + Sync>(&self, value: &T) -> Result<String> {
         let json = serde_json::to_value(value)?;
         let ipld = ipld::json_to_ipld(json)?;
         let bytes = serde_ipld_dagcbor::to_vec(&ipld)
@@ -77,13 +62,13 @@ impl EmbeddedNode {
     /// Store already-encoded DAG-CBOR bytes as a block (Kubo's `dag/put` with
     /// `input-codec=dag-cbor`). Used for signed DID documents, whose bytes must
     /// stay untouched so their proof keeps verifying.
-    pub async fn dag_put_cbor(&self, bytes: &[u8]) -> Result<String> {
+    pub fn dag_put_cbor(&self, bytes: &[u8]) -> Result<String> {
         self.store.put_block(bytes, CODEC_DAG_CBOR)
     }
 
     /// Fetch a `dag-cbor` block and deserialise it directly from DAG-CBOR
     /// (Kubo's `dag/get` with `output-codec=dag-cbor`), preserving IPLD links.
-    pub async fn dag_get_cbor<T: DeserializeOwned>(&self, cid: &str) -> Result<T> {
+    pub fn dag_get_cbor<T: DeserializeOwned>(&self, cid: &str) -> Result<T> {
         let parsed = Cid::try_from(cid).with_context(|| format!("invalid CID {cid:?}"))?;
         let bytes = self
             .store
@@ -94,7 +79,7 @@ impl EmbeddedNode {
     }
 
     /// Fetch a `dag-cbor` block and deserialise it from its `dag-json` shape.
-    pub async fn dag_get<T: DeserializeOwned>(&self, cid: &str) -> Result<T> {
+    pub fn dag_get<T: DeserializeOwned>(&self, cid: &str) -> Result<T> {
         let parsed = Cid::try_from(cid).with_context(|| format!("invalid CID {cid:?}"))?;
         let bytes = self
             .store
@@ -108,8 +93,8 @@ impl EmbeddedNode {
     }
 
     /// Add raw bytes as a `UnixFS` file (Kubo's default `add` profile).
-    pub async fn add_bytes(&self, data: Vec<u8>, pin: bool) -> Result<String> {
-        let cid = self.store.put_unixfs_file(&data)?;
+    pub fn add_bytes(&self, data: &[u8], pin: bool) -> Result<String> {
+        let cid = self.store.put_unixfs_file(data)?;
         if pin {
             self.store.pin_add(&cid)?;
         }
@@ -117,32 +102,21 @@ impl EmbeddedNode {
     }
 
     /// Fetch content bytes (`cat`), resolving `UnixFS` files.
-    pub async fn cat_bytes(&self, cid: &str) -> Result<Vec<u8>> {
+    pub fn cat_bytes(&self, cid: &str) -> Result<Vec<u8>> {
         let parsed = Cid::try_from(cid).with_context(|| format!("invalid CID {cid:?}"))?;
         self.store.cat(&parsed)
     }
 
-    pub async fn pin_add(&self, cid: &str) -> Result<()> {
+    pub fn pin_add(&self, cid: &str) -> Result<()> {
         self.store.pin_add(cid)
     }
 
-    pub async fn pin_update(&self, old: &str, new: &str) -> Result<()> {
+    pub fn pin_update(&self, old: &str, new: &str) -> Result<()> {
         self.store.pin_update(old, new)
     }
 
-    #[allow(dead_code)] // exposed for GC wiring and tests
-    pub fn pins(&self) -> Vec<String> {
-        self.store.pins()
-    }
-
-    /// Garbage-collect blocks not reachable from any pinned root.
-    #[allow(dead_code)] // exposed for quota management and tests
-    pub fn gc(&self) -> Result<usize> {
-        self.store.gc()
-    }
-
     /// Resolve an `/ipfs/<cid>`, `/ipns/<name>` or bare-CID path to a CID.
-    pub async fn resolve_path(&self, path: &str) -> Result<String> {
+    pub fn resolve_path(&self, path: &str) -> Result<String> {
         if !path.starts_with('/') {
             return Ok(path.to_string());
         }
@@ -156,7 +130,7 @@ impl EmbeddedNode {
             if name.is_empty() || name.contains('/') {
                 bail!("unsupported IPNS path {path:?}");
             }
-            if let Some(value) = self.resolve_ipns(name).await? {
+            if let Some(value) = self.resolve_ipns(name)? {
                 return Ok(value
                     .trim_start_matches('/')
                     .strip_prefix("ipfs/")
@@ -174,7 +148,7 @@ impl EmbeddedNode {
     /// previous publisher (for example Kubo) has already published records but
     /// no local record exists yet. Returns the published value path,
     /// `/ipfs/<cid>`.
-    pub async fn ipns_publish(
+    pub fn ipns_publish(
         &self,
         secret: &[u8; 32],
         value_cid: &str,
@@ -205,20 +179,13 @@ impl EmbeddedNode {
     }
 
     /// Resolve an IPNS name from locally stored records.
-    pub async fn resolve_ipns(&self, name: &str) -> Result<Option<String>> {
+    pub fn resolve_ipns(&self, name: &str) -> Result<Option<String>> {
         let name_bytes = ipns::ipns_name_bytes(name)?;
         let Some(bytes) = self.store.load_local_ipns(&name_bytes)? else {
             return Ok(None);
         };
         let record = ipns::verify_record(&name_bytes, &bytes, time::OffsetDateTime::now_utc())?;
         Ok(Some(record.value))
-    }
-
-    /// The locally stored IPNS record sequence for `name`, if any.
-    #[allow(dead_code)] // used to continue sequences across publishers
-    pub fn local_ipns_sequence(&self, name: &str) -> Result<Option<u64>> {
-        let name_bytes = ipns::ipns_name_bytes(name)?;
-        self.store.local_ipns_sequence(&name_bytes)
     }
 }
 
@@ -242,6 +209,16 @@ mod tests {
         dir
     }
 
+    fn open_node(root: &Path) -> EmbeddedNode {
+        EmbeddedNode::open_with_limits(root, Limits::default()).unwrap()
+    }
+
+    fn sequence(node: &EmbeddedNode, name: &str) -> Option<u64> {
+        node.store
+            .local_ipns_sequence(&ipns::ipns_name_bytes(name).unwrap())
+            .unwrap()
+    }
+
     #[derive(Debug, PartialEq, Serialize, Deserialize)]
     struct TestLink {
         #[serde(rename = "/")]
@@ -256,10 +233,10 @@ mod tests {
         tags: Vec<String>,
     }
 
-    #[tokio::test]
-    async fn dag_put_get_round_trips_with_links() {
+    #[test]
+    fn dag_put_get_round_trips_with_links() {
         let root = temp_root("dag");
-        let node = EmbeddedNode::open(&root).unwrap();
+        let node = open_node(&root);
         let value = TestNode {
             name: "room".into(),
             acl: TestLink {
@@ -268,169 +245,139 @@ mod tests {
             count: 3,
             tags: vec!["a".into(), "b".into()],
         };
-        let cid = node.dag_put(&value).await.unwrap();
+        let cid = node.dag_put(&value).unwrap();
         assert!(cid.starts_with("bafyrei"));
-        let back: TestNode = node.dag_get(&cid).await.unwrap();
+        let back: TestNode = node.dag_get(&cid).unwrap();
         assert_eq!(back, value);
         let _ = fs::remove_dir_all(root);
     }
 
-    #[tokio::test]
-    async fn add_and_cat_round_trip() {
+    #[test]
+    fn add_and_cat_round_trip() {
         let root = temp_root("cat");
-        let node = EmbeddedNode::open(&root).unwrap();
-        let cid = node
-            .add_bytes(b"(define x 42)\n".to_vec(), false)
-            .await
-            .unwrap();
+        let node = open_node(&root);
+        let cid = node.add_bytes(b"(define x 42)\n", false).unwrap();
         // UnixFS dag-pb files keep Kubo's CIDv0 form.
         assert!(cid.starts_with("Qm"));
-        let out = node.cat_bytes(&cid).await.unwrap();
+        let out = node.cat_bytes(&cid).unwrap();
         assert_eq!(out, b"(define x 42)\n");
         let _ = fs::remove_dir_all(root);
     }
 
-    #[tokio::test]
-    async fn pin_add_and_update_track_roots() {
+    #[test]
+    fn pin_add_and_update_track_roots() {
         let root = temp_root("pins");
-        let node = EmbeddedNode::open(&root).unwrap();
-        let old = node.dag_put(&serde_json::json!({"v": 1})).await.unwrap();
-        let new = node.dag_put(&serde_json::json!({"v": 2})).await.unwrap();
+        let node = open_node(&root);
+        let old = node.dag_put(&serde_json::json!({"v": 1})).unwrap();
+        let new = node.dag_put(&serde_json::json!({"v": 2})).unwrap();
 
-        node.pin_add(&old).await.unwrap();
-        assert_eq!(node.pins(), vec![old.clone()]);
-        node.pin_update(&old, &new).await.unwrap();
-        assert_eq!(node.pins(), vec![new.clone()]);
+        node.pin_add(&old).unwrap();
+        assert_eq!(node.store.pins().len(), 1);
+        assert_eq!(node.store.pins()[0], old);
+        node.pin_update(&old, &new).unwrap();
+        assert_eq!(node.store.pins().len(), 1);
+        assert_eq!(node.store.pins()[0], new);
         let _ = fs::remove_dir_all(root);
-    }
-
-    #[tokio::test]
-    async fn gc_removes_unpinned_blocks() {
-        let root = temp_root("gc");
-        let node = EmbeddedNode::open(&root).unwrap();
-        let kept = node
-            .dag_put(&serde_json::json!({"v": "kept"}))
-            .await
-            .unwrap();
-        let dropped = node
-            .dag_put(&serde_json::json!({"v": "dropped"}))
-            .await
-            .unwrap();
-        node.pin_add(&kept).await.unwrap();
-        let removed = node.gc().unwrap();
-        assert_eq!(removed, 1);
-        assert!(node.dag_get::<serde_json::Value>(&kept).await.is_ok());
-        assert!(node.dag_get::<serde_json::Value>(&dropped).await.is_err());
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[tokio::test]
-    async fn ipns_publish_and_resolve_round_trip() {
-        let root = temp_root("ipns");
-        let node = EmbeddedNode::open(&root).unwrap();
-        let secret = [7u8; 32];
-        let cid = node.dag_put(&serde_json::json!({"doc": 1})).await.unwrap();
-
-        let value = node.ipns_publish(&secret, &cid, 24, None).await.unwrap();
-        assert_eq!(value, format!("/ipfs/{cid}"));
-
-        let name = ma_core::ipns_from_secret(secret).unwrap();
-        let resolved = node.resolve_ipns(&name).await.unwrap().unwrap();
-        assert_eq!(resolved, value);
-        assert_eq!(node.local_ipns_sequence(&name).unwrap(), Some(0));
-
-        // Re-publishing bumps the sequence.
-        let cid2 = node.dag_put(&serde_json::json!({"doc": 2})).await.unwrap();
-        node.ipns_publish(&secret, &cid2, 24, None).await.unwrap();
-        assert_eq!(node.local_ipns_sequence(&name).unwrap(), Some(1));
-
-        // An external hint above our local sequence also wins.
-        let cid3 = node.dag_put(&serde_json::json!({"doc": 3})).await.unwrap();
-        node.ipns_publish(&secret, &cid3, 24, Some(41))
-            .await
-            .unwrap();
-        assert_eq!(node.local_ipns_sequence(&name).unwrap(), Some(42));
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[tokio::test]
-    async fn resolve_path_handles_ipfs_ipns_and_bare_cids() {
-        let root = temp_root("resolve");
-        let node = EmbeddedNode::open(&root).unwrap();
-        let secret = [9u8; 32];
-        let cid = node.dag_put(&serde_json::json!({"doc": 1})).await.unwrap();
-        node.ipns_publish(&secret, &cid, 24, None).await.unwrap();
-        let name = ma_core::ipns_from_secret(secret).unwrap();
-
-        assert_eq!(node.resolve_path(&cid).await.unwrap(), cid);
-        assert_eq!(
-            node.resolve_path(&format!("/ipfs/{cid}")).await.unwrap(),
-            cid
-        );
-        assert_eq!(
-            node.resolve_path(&format!("/ipns/{name}")).await.unwrap(),
-            cid
-        );
     }
 
     #[test]
-    fn dht_server_is_opt_in_and_serve_policy_is_pinned_only() {
-        let limits = Limits::default();
-        assert!(!limits.dht_server);
-        assert!(limits.serve_pinned_only);
-    }
-
-    #[tokio::test]
-    async fn serve_policy_serves_only_pinned_content() {
-        let root = temp_root("serve");
-        let node = EmbeddedNode::open(&root).unwrap();
-        let cid = node.dag_put(&serde_json::json!({"v": 1})).await.unwrap();
-        assert!(!node.is_servable(&cid));
-        node.pin_add(&cid).await.unwrap();
-        assert!(node.is_servable(&cid));
+    fn gc_removes_unpinned_blocks() {
+        let root = temp_root("gc");
+        let node = open_node(&root);
+        let kept = node.dag_put(&serde_json::json!({"v": "kept"})).unwrap();
+        let dropped = node.dag_put(&serde_json::json!({"v": "dropped"})).unwrap();
+        node.pin_add(&kept).unwrap();
+        let removed = node.store.gc().unwrap();
+        assert_eq!(removed, 1);
+        assert!(node.dag_get::<serde_json::Value>(&kept).is_ok());
+        assert!(node.dag_get::<serde_json::Value>(&dropped).is_err());
         let _ = fs::remove_dir_all(root);
     }
 
-    #[tokio::test]
-    async fn store_quota_reclaims_unpinned_blocks() {
+    #[test]
+    fn ipns_publish_and_resolve_round_trip() {
+        let root = temp_root("ipns");
+        let node = open_node(&root);
+        let secret = [7u8; 32];
+        let cid = node.dag_put(&serde_json::json!({"doc": 1})).unwrap();
+
+        let value = node.ipns_publish(&secret, &cid, 24, None).unwrap();
+        assert_eq!(value, format!("/ipfs/{cid}"));
+
+        let name = ma_core::ipns_from_secret(secret).unwrap();
+        let resolved = node.resolve_ipns(&name).unwrap().unwrap();
+        assert_eq!(resolved, value);
+        assert_eq!(sequence(&node, &name), Some(0));
+
+        // Re-publishing bumps the sequence.
+        let cid2 = node.dag_put(&serde_json::json!({"doc": 2})).unwrap();
+        node.ipns_publish(&secret, &cid2, 24, None).unwrap();
+        assert_eq!(sequence(&node, &name), Some(1));
+
+        // An external hint above our local sequence also wins.
+        let cid3 = node.dag_put(&serde_json::json!({"doc": 3})).unwrap();
+        node.ipns_publish(&secret, &cid3, 24, Some(41)).unwrap();
+        assert_eq!(sequence(&node, &name), Some(42));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn resolve_path_handles_ipfs_ipns_and_bare_cids() {
+        let root = temp_root("resolve");
+        let node = open_node(&root);
+        let secret = [9u8; 32];
+        let cid = node.dag_put(&serde_json::json!({"doc": 1})).unwrap();
+        node.ipns_publish(&secret, &cid, 24, None).unwrap();
+        let name = ma_core::ipns_from_secret(secret).unwrap();
+
+        assert_eq!(node.resolve_path(&cid).unwrap(), cid);
+        assert_eq!(node.resolve_path(&format!("/ipfs/{cid}")).unwrap(), cid);
+        assert_eq!(node.resolve_path(&format!("/ipns/{name}")).unwrap(), cid);
+    }
+
+    #[test]
+    fn dht_server_is_opt_in() {
+        assert!(!Limits::default().dht_server);
+    }
+
+    #[test]
+    fn store_quota_reclaims_unpinned_blocks() {
         let root = temp_root("quota-reclaim");
         let limits = Limits {
             max_store_bytes: 60,
             ..Limits::default()
         };
         let node = EmbeddedNode::open_with_limits(&root, limits).unwrap();
-        let pinned = node.dag_put(&serde_json::json!({"v": 0})).await.unwrap();
-        node.pin_add(&pinned).await.unwrap();
+        let pinned = node.dag_put(&serde_json::json!({"v": 0})).unwrap();
+        node.pin_add(&pinned).unwrap();
 
         let first = node
-            .add_bytes(vec![1u8; 32], false)
-            .await
+            .add_bytes(&[1u8; 32], false)
             .expect("first unpinned block fits");
         let second = node
-            .add_bytes(vec![2u8; 32], false)
-            .await
+            .add_bytes(&[2u8; 32], false)
             .expect("quota gc frees the first unpinned block");
-        assert!(node.dag_get::<serde_json::Value>(&pinned).await.is_ok());
-        assert!(node.cat_bytes(&first).await.is_err());
-        assert_eq!(node.cat_bytes(&second).await.unwrap(), vec![2u8; 32]);
+        assert!(node.dag_get::<serde_json::Value>(&pinned).is_ok());
+        assert!(node.cat_bytes(&first).is_err());
+        assert_eq!(node.cat_bytes(&second).unwrap(), vec![2u8; 32]);
         let _ = fs::remove_dir_all(root);
     }
 
-    #[tokio::test]
-    async fn store_quota_refuses_when_pinned_content_fills_it() {
+    #[test]
+    fn store_quota_refuses_when_a_single_block_exceeds_it() {
         let root = temp_root("quota-full");
         let limits = Limits {
             max_store_bytes: 20,
             ..Limits::default()
         };
         let node = EmbeddedNode::open_with_limits(&root, limits).unwrap();
-        let err = node.add_bytes(vec![1u8; 32], false).await.unwrap_err();
+        let err = node.add_bytes(&[1u8; 32], false).unwrap_err();
         assert!(err.to_string().contains("cache quota"), "{err}");
         let _ = fs::remove_dir_all(root);
     }
 
-    #[tokio::test]
-    async fn pinned_content_is_exempt_from_cache_quota() {
+    #[test]
+    fn pinned_content_is_exempt_from_cache_quota() {
         let root = temp_root("pinned-exempt");
         let limits = Limits {
             max_store_bytes: 100,
@@ -440,35 +387,33 @@ mod tests {
         for byte in 0u8..3 {
             let data = vec![byte; 32];
             let cid = node
-                .add_bytes(data.clone(), false)
-                .await
+                .add_bytes(&data, false)
                 .unwrap_or_else(|err| panic!("pinned content must fit: {err}"));
-            node.pin_add(&cid).await.unwrap();
-            assert_eq!(node.cat_bytes(&cid).await.unwrap(), data);
+            node.pin_add(&cid).unwrap();
+            assert_eq!(node.cat_bytes(&cid).unwrap(), data);
         }
         let _ = fs::remove_dir_all(root);
     }
 
-    #[tokio::test]
-    async fn large_content_is_chunked_into_small_blocks() {
+    #[test]
+    fn large_content_is_chunked_into_small_blocks() {
         let root = temp_root("chunked");
-        let node = EmbeddedNode::open(&root).unwrap();
+        let node = open_node(&root);
         // A 14 MiB behaviour wasm, like the ones the python actor runtime uses.
         let size = 14 * 1024 * 1024;
         let data: Vec<u8> = (0..size).map(|i: u32| (i % 251) as u8).collect();
-        let cid = node.add_bytes(data.clone(), false).await.unwrap();
-        assert_eq!(node.cat_bytes(&cid).await.unwrap(), data);
+        let cid = node.add_bytes(&data, false).unwrap();
+        assert_eq!(node.cat_bytes(&cid).unwrap(), data);
 
         // 14 MiB at 256 KiB chunks → 56 leaves + 1 root, every block small.
         let (blocks, largest) = block_stats(&root);
         assert_eq!(blocks, 57);
         assert!(largest < 300_000, "largest block was {largest} bytes");
 
-        // Pinning the root keeps every leaf alive across GC and servable.
-        node.pin_add(&cid).await.unwrap();
-        assert!(node.is_servable(&cid));
-        assert_eq!(node.gc().unwrap(), 0);
-        assert_eq!(node.cat_bytes(&cid).await.unwrap(), data);
+        // Pinning the root keeps every leaf alive across GC.
+        node.pin_add(&cid).unwrap();
+        assert_eq!(node.store.gc().unwrap(), 0);
+        assert_eq!(node.cat_bytes(&cid).unwrap(), data);
         let _ = fs::remove_dir_all(root);
     }
 

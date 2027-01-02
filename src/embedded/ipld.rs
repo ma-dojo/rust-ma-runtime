@@ -79,20 +79,19 @@ fn number_to_ipld(number: &serde_json::Number) -> Result<Ipld> {
 }
 
 /// Convert [`Ipld`] back to `serde_json::Value` using DAG-JSON conventions.
-#[allow(clippy::option_if_let_else)]
 pub fn ipld_to_json(ipld: &Ipld) -> Value {
     match ipld {
         Ipld::Null => Value::Null,
         Ipld::Bool(flag) => Value::Bool(*flag),
-        Ipld::Integer(value) => {
-            if let Ok(small) = i64::try_from(*value) {
-                Value::Number(small.into())
-            } else if let Ok(large) = u64::try_from(*value) {
-                Value::Number(large.into())
-            } else {
-                Value::String(value.to_string())
-            }
-        }
+        Ipld::Integer(value) => i64::try_from(*value).map_or_else(
+            |_| {
+                u64::try_from(*value).map_or_else(
+                    |_| Value::String(value.to_string()),
+                    |large| Value::Number(large.into()),
+                )
+            },
+            |small| Value::Number(small.into()),
+        ),
         Ipld::Float(value) => {
             serde_json::Number::from_f64(*value).map_or(Value::Null, Value::Number)
         }
