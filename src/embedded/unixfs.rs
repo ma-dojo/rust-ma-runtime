@@ -20,6 +20,7 @@ pub const CODEC_DAG_PB: u64 = 0x70;
 pub const CHUNK_SIZE: usize = 262_144;
 
 const UNIXFS_RAW: u64 = 0;
+const UNIXFS_DIRECTORY: u64 = 1;
 const UNIXFS_FILE: u64 = 2;
 const UNIXFS_HAMT_SHARD: u64 = 5;
 
@@ -146,7 +147,7 @@ pub fn node_kind(unixfs: &UnixFsData) -> u64 {
 ///
 /// `load` reads a child block by CID bytes (a raw multihash for `CIDv0` links,
 /// CID bytes otherwise). Returns an error for directories and `HAMT` shards,
-/// which the content model does not use.
+/// which the content model does not write.
 pub fn read_file<F>(block: &[u8], load: &mut F) -> Result<Vec<u8>>
 where
     F: FnMut(&[u8]) -> Result<Vec<u8>>,
@@ -169,6 +170,25 @@ where
     }
 }
 
+/// Look up `name` in a `UnixFS` directory node and return its child link bytes.
+///
+/// Returns `Ok(None)` when the directory has no such entry. Files are not
+/// directories, and `HAMT` shards are unsupported.
+pub fn directory_entry(block: &[u8], name: &str) -> Result<Option<Vec<u8>>> {
+    let (node, unixfs) = decode_node(block)?;
+    match node_kind(&unixfs) {
+        UNIXFS_DIRECTORY => Ok(node
+            .links
+            .into_iter()
+            .find(|link| link.name.as_deref() == Some(name))
+            .and_then(|link| link.hash)),
+        UNIXFS_HAMT_SHARD => {
+            bail!("UnsupportedUnixFs: HAMT-sharded directory entry lookup is not supported")
+        }
+        other => bail!("UnsupportedUnixFs: expected a directory node, got type {other}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -179,6 +199,36 @@ mod tests {
         let block = encode_file(data);
         let out = read_file(&block, &mut |_| bail!("no links expected")).unwrap();
         assert_eq!(out, data);
+    }
+
+    #[test]
+    fn directory_entry_finds_named_child_and_rejects_files() {
+        let node = PbNode {
+            data: Some(
+                UnixFsData {
+                    r#type: Some(UNIXFS_DIRECTORY),
+                    ..UnixFsData::default()
+                }
+                .encode_to_vec(),
+            ),
+            links: vec![PbLink {
+                hash: Some(b"child-cid".to_vec()),
+                name: Some("index.html".to_string()),
+                tsize: Some(1),
+            }],
+        };
+        let block = node.encode_to_vec();
+        assert_eq!(
+            directory_entry(&block, "index.html").unwrap().as_deref(),
+            Some(&b"child-cid"[..])
+        );
+        assert!(directory_entry(&block, "missing.js").unwrap().is_none());
+
+        let file = encode_file(b"content");
+        let error = directory_entry(&file, "index.html")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("expected a directory node"), "{error}");
     }
 
     #[test]

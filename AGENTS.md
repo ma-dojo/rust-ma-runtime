@@ -522,6 +522,12 @@ The JSON object contains:
 }
 ```
 
+`/operator/…` assets are fetched from the manifest's `operator` source through
+the active content backend and cached per `(source, path)` under
+`$XDG_DATA_HOME/ma/operator-cache`; a failed fetch falls back to the last cached
+copy. The embedded backend resolves `/ipfs/<cid>/…` and `/ipns/<name>/…`
+subpaths through `UnixFS` directory links.
+
 ## Wire format rules
 
 **All data over iroh transport is CBOR. No JSON is sent between peers.**

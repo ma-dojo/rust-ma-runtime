@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -10,6 +11,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use noyalib::compat::serde_yaml;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
 use tower_http::cors::{Any, CorsLayer};
 use tracing::{info, warn};
@@ -57,11 +59,76 @@ struct ProcessMetrics {
     open_fds: Option<u64>,
 }
 
+/// Last known copy of every Operator asset fetched from the configured source.
+///
+/// Assets are stored by content hash of `(source, path)` so a changed Operator
+/// source never serves another source's files. A successful fetch replaces the
+/// cached copy; a failed fetch falls back to it.
+struct OperatorCache {
+    dir: Option<PathBuf>,
+    counter: AtomicU64,
+}
+
+impl OperatorCache {
+    const fn new(dir: Option<PathBuf>) -> Self {
+        Self {
+            dir,
+            counter: AtomicU64::new(0),
+        }
+    }
+
+    fn default_dir() -> Option<PathBuf> {
+        let base = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share"))
+            })?;
+        Some(base.join("ma").join("operator-cache"))
+    }
+
+    fn file(&self, source: &str, path: &str) -> Option<PathBuf> {
+        let dir = self.dir.as_ref()?;
+        let mut hasher = Sha256::new();
+        hasher.update(source.as_bytes());
+        hasher.update([0u8]);
+        hasher.update(path.as_bytes());
+        Some(dir.join(hex::encode(hasher.finalize())))
+    }
+
+    fn get(&self, source: &str, path: &str) -> Option<Vec<u8>> {
+        std::fs::read(self.file(source, path)?).ok()
+    }
+
+    fn put(&self, source: &str, path: &str, bytes: &[u8]) {
+        let Some(file) = self.file(source, path) else {
+            return;
+        };
+        let Some(dir) = file.parent() else {
+            return;
+        };
+        if std::fs::create_dir_all(dir).is_err() {
+            return;
+        }
+        let tmp = file.with_extension(format!(
+            "tmp.{}.{}",
+            std::process::id(),
+            self.counter.fetch_add(1, Ordering::Relaxed)
+        ));
+        if std::fs::write(&tmp, bytes).is_err() {
+            return;
+        }
+        if std::fs::rename(&tmp, &file).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
 /// Combined axum router state for the status server.
 #[derive(Clone)]
 pub struct StatusState {
     pub stats: SharedStats,
     pub acl: SharedAcl,
+    operator_cache: Arc<OperatorCache>,
 }
 
 pub fn spawn_status_server(stats: SharedStats, acl: SharedAcl, status_bind: SocketAddr) {
@@ -83,7 +150,11 @@ pub fn spawn_status_server(stats: SharedStats, acl: SharedAcl, status_bind: Sock
         .route("/claim", post(handle_claim))
         .fallback(handle_operator_root_asset)
         .layer(cors)
-        .with_state(StatusState { stats, acl });
+        .with_state(StatusState {
+            stats,
+            acl,
+            operator_cache: Arc::new(OperatorCache::new(OperatorCache::default_dir())),
+        });
 
     tokio::spawn(async move {
         let listener = tokio::net::TcpListener::bind(status_bind)
@@ -438,7 +509,7 @@ async fn handle_ipld_path(
             .into_response(),
         Ok(None) => text_response(StatusCode::NOT_FOUND, "IPLD path not found"),
         Err(e) => {
-            warn!(path = %ipfs_path, error = %e, "failed to relay IPLD block from the content backend");
+            warn!(path = %ipfs_path, error = %format!("{e:#}"), "failed to relay IPLD block from the content backend");
             text_response(StatusCode::BAD_GATEWAY, "failed to fetch IPLD block")
         }
     }
@@ -467,7 +538,7 @@ async fn handle_gateway_path(
             .into_response(),
         Ok(None) => text_response(StatusCode::NOT_FOUND, "gateway path not found"),
         Err(e) => {
-            warn!(namespace, path = %path, error = %e, "failed to relay gateway asset from the content backend");
+            warn!(namespace, path = %path, error = %format!("{e:#}"), "failed to relay gateway asset from the content backend");
             text_response(
                 StatusCode::BAD_GATEWAY,
                 "failed to fetch gateway asset from the content backend",
@@ -496,24 +567,45 @@ async fn serve_operator_path(state: StatusState, path: &str) -> axum::response::
 
     let ipfs_path = operator_asset_path(&operator_source, path);
     match crate::content::cat_ipfs_path(&kubo_rpc_url, &ipfs_path).await {
-        Ok(Some(bytes)) => (
-            StatusCode::OK,
-            [
-                (header::CONTENT_TYPE, content_type_for_path(path)),
-                (header::CACHE_CONTROL, "no-store"),
-            ],
-            bytes,
-        )
-            .into_response(),
-        Ok(None) => text_response(StatusCode::NOT_FOUND, "operator asset not found"),
+        Ok(Some(bytes)) => {
+            state.operator_cache.put(&operator_source, path, &bytes);
+            operator_asset_response(path, bytes)
+        }
+        Ok(None) => state
+            .operator_cache
+            .get(&operator_source, path)
+            .map_or_else(
+                || text_response(StatusCode::NOT_FOUND, "operator asset not found"),
+                |bytes| operator_asset_response(path, bytes),
+            ),
         Err(e) => {
-            warn!(path = %path, source = %operator_source, error = %e, "failed to proxy operator asset from IPFS");
-            text_response(
-                StatusCode::BAD_GATEWAY,
-                "failed to fetch operator asset from IPFS",
-            )
+            warn!(path = %path, source = %operator_source, error = %format!("{e:#}"), "failed to proxy operator asset from IPFS");
+            state
+                .operator_cache
+                .get(&operator_source, path)
+                .map_or_else(
+                    || {
+                        text_response(
+                            StatusCode::BAD_GATEWAY,
+                            "failed to fetch operator asset from IPFS",
+                        )
+                    },
+                    |bytes| operator_asset_response(path, bytes),
+                )
         }
     }
+}
+
+fn operator_asset_response(path: &str, bytes: Vec<u8>) -> axum::response::Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, content_type_for_path(path)),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        bytes,
+    )
+        .into_response()
 }
 
 /// Fetch bytes for an `/ipfs/…` or `/ipns/…` gateway path.
@@ -623,7 +715,7 @@ async fn handle_bootstrap_yaml(State(state): State<StatusState>) -> impl IntoRes
         )
             .into_response(),
         Err(e) => {
-            warn!(error = %e, "failed to export bootstrap.yaml");
+            warn!(error = %format!("{e:#}"), "failed to export bootstrap.yaml");
             (
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR,
                 [(axum::http::header::CONTENT_TYPE, "text/plain")],
@@ -680,7 +772,7 @@ async fn handle_claim(
     if let Some(ref path) = config_path {
         match persist_owners_to_config(path, &new_owners) {
             Ok(()) => info!("{}", crate::i18n::t("runtime-claim-persisted")),
-            Err(e) => warn!(error = %e, "failed to persist owners to config.yaml"),
+            Err(e) => warn!(error = %format!("{e:#}"), "failed to persist owners to config.yaml"),
         }
     }
 
@@ -803,7 +895,7 @@ pub async fn bootstrap_minimal_manifest(
 mod tests {
     use super::{
         default_config_string, gateway_bytes, normalize_operator_source, operator_asset_path,
-        operator_source_trust_notice, OPERATOR_CONFIG_KEY,
+        operator_source_trust_notice, OperatorCache, OPERATOR_CONFIG_KEY,
     };
     use crate::crud::config::DEFAULT_OPERATOR_SOURCE;
 
@@ -857,6 +949,31 @@ mod tests {
             operator_asset_path("/ipfs/bafybeigdyrzt/", "style/operator.css"),
             "/ipfs/bafybeigdyrzt/style/operator.css"
         );
+    }
+
+    #[test]
+    fn operator_cache_keeps_latest_copy_per_source_and_path() {
+        let dir = crate::embedded::temp_root("operator-cache");
+        let cache = OperatorCache::new(Some(dir.clone()));
+        assert!(cache.get("/ipns/a", "index.html").is_none());
+
+        cache.put("/ipns/a", "index.html", b"first");
+        assert_eq!(
+            cache.get("/ipns/a", "index.html").as_deref(),
+            Some(&b"first"[..])
+        );
+
+        cache.put("/ipns/a", "index.html", b"second");
+        assert_eq!(
+            cache.get("/ipns/a", "index.html").as_deref(),
+            Some(&b"second"[..])
+        );
+        assert!(cache.get("/ipns/b", "index.html").is_none());
+        assert!(cache.get("/ipns/a", "app.js").is_none());
+        assert!(OperatorCache::new(None)
+            .get("/ipns/a", "index.html")
+            .is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

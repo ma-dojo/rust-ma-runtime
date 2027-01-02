@@ -252,31 +252,62 @@ impl EmbeddedNode {
     }
 
     /// Resolve an `/ipfs/<cid>`, `/ipns/<name>` or bare-CID path to a CID.
+    ///
+    /// Subpaths under `/ipfs/<cid>/…` or `/ipns/<name>/…` are resolved by
+    /// following `UnixFS` directory links.
     pub fn resolve_path(&self, path: &str) -> Result<String> {
         if !path.starts_with('/') {
             return Ok(path.to_string());
         }
-        if let Some(cid) = path.strip_prefix("/ipfs/") {
-            if !cid.is_empty() && !cid.contains('/') {
-                return Ok(cid.to_string());
+        if let Some(rest) = path.strip_prefix("/ipfs/") {
+            let mut parts = rest.split('/').filter(|part| !part.is_empty());
+            let Some(root) = parts.next() else {
+                bail!("unsupported content path {path:?}: expected /ipfs/<cid>");
+            };
+            let mut cid = parse_cid(root)?;
+            let mut descended = false;
+            for segment in parts {
+                cid = self.directory_entry(&cid, segment)?;
+                descended = true;
             }
+            return Ok(if descended {
+                cid.to_string()
+            } else {
+                root.to_string()
+            });
         }
-        if let Some(name) = path.strip_prefix("/ipns/") {
-            let name = name.trim_end_matches('/');
-            if name.is_empty() || name.contains('/') {
-                bail!("unsupported IPNS path {path:?}: expected /ipns/<name>");
-            }
+        if let Some(rest) = path.strip_prefix("/ipns/") {
+            let mut parts = rest.split('/').filter(|part| !part.is_empty());
+            let Some(name) = parts.next() else {
+                bail!("unsupported content path {path:?}: expected /ipns/<name>");
+            };
             let value = self
                 .resolve_ipns(name)
                 .with_context(|| format!("resolving {path}"))?;
-            if let Some(value) = value {
-                return Ok(value_to_cid(&value));
+            let Some(value) = value else {
+                bail!("IPNS name {name} has no record locally or on IPFS");
+            };
+            let root = value_to_cid(&value);
+            let mut cid = parse_cid(&root)?;
+            let mut descended = false;
+            for segment in parts {
+                cid = self.directory_entry(&cid, segment)?;
+                descended = true;
             }
-            bail!("IPNS name {name} has no record locally or on IPFS");
+            return Ok(if descended { cid.to_string() } else { root });
         }
         bail!(
             "unsupported content path {path:?}: expected a bare CID, /ipfs/<cid> or /ipns/<name>"
         );
+    }
+
+    /// Resolve one named entry in a `UnixFS` directory block.
+    fn directory_entry(&self, directory: &Cid, name: &str) -> Result<Cid> {
+        let block = self.read_block_cid(directory)?;
+        let hash = unixfs::directory_entry(&block, name)?
+            .ok_or_else(|| anyhow!("{directory} has no entry named {name:?}"))?;
+        Cid::try_from(hash.as_slice())
+            .with_context(|| format!("invalid link CID for {name:?} in {directory}"))
     }
 
     /// Publish a new IPNS record for `secret`, pointing at `value_cid`.
@@ -539,6 +570,73 @@ mod tests {
         assert_eq!(node.resolve_path(&cid).unwrap(), cid);
         assert_eq!(node.resolve_path(&format!("/ipfs/{cid}")).unwrap(), cid);
         assert_eq!(node.resolve_path(&format!("/ipns/{name}")).unwrap(), cid);
+    }
+
+    #[test]
+    fn resolve_path_walks_unixfs_directories() {
+        use prost::Message;
+
+        fn directory(entries: &[(&str, &Cid)]) -> Vec<u8> {
+            let node = unixfs::PbNode {
+                data: Some(
+                    unixfs::UnixFsData {
+                        r#type: Some(1),
+                        ..Default::default()
+                    }
+                    .encode_to_vec(),
+                ),
+                links: entries
+                    .iter()
+                    .map(|(name, cid)| unixfs::PbLink {
+                        hash: Some(cid.to_bytes()),
+                        name: Some((*name).to_string()),
+                        tsize: Some(0),
+                    })
+                    .collect(),
+            };
+            node.encode_to_vec()
+        }
+
+        let root = temp_root("dirpath");
+        let node = open_node(&root);
+        let file = node.add_bytes(b"hello", false).unwrap();
+        let file_cid = parse_cid(&file).unwrap();
+
+        let sub_block = directory(&[("app.js", &file_cid)]);
+        let sub_cid = node
+            .store
+            .put_block(&sub_block, unixfs::CODEC_DAG_PB)
+            .unwrap();
+        let sub_parsed = parse_cid(&sub_cid).unwrap();
+        let dir_block = directory(&[("index.html", &file_cid), ("i18n", &sub_parsed)]);
+        let dir_cid = node
+            .store
+            .put_block(&dir_block, unixfs::CODEC_DAG_PB)
+            .unwrap();
+
+        assert_eq!(
+            node.resolve_path(&format!("/ipfs/{dir_cid}/index.html"))
+                .unwrap(),
+            file
+        );
+        assert_eq!(
+            node.resolve_path(&format!("/ipfs/{dir_cid}/i18n/app.js"))
+                .unwrap(),
+            file
+        );
+        assert!(node
+            .resolve_path(&format!("/ipfs/{dir_cid}/missing.js"))
+            .is_err());
+
+        let secret = [11u8; 32];
+        node.ipns_publish(&secret, &dir_cid, 24, None).unwrap();
+        let name = ma_core::ipns_from_secret(secret).unwrap();
+        assert_eq!(
+            node.resolve_path(&format!("/ipns/{name}/index.html"))
+                .unwrap(),
+            file
+        );
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

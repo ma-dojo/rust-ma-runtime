@@ -844,7 +844,7 @@ never be removed via CRUD), never resolved specially.
 | `GET /bootstrap.yaml` | `text/yaml` | Bootstrap template for this runtime |
 | `GET /operator` | `text/html` | Redirects to `/operator/` |
 | `GET /operator/` | `text/html` | Local Operator app served from the configured `/config/operator` IPFS/IPNS source |
-| `GET /operator/*path` | varies | Local Operator assets proxied from IPFS |
+| `GET /operator/*path` | varies | Local Operator assets fetched from IPFS and cached |
 | `POST /claim` | — | Claim ownership: body `{"owner":"did:ma:…"}` |
 
 For a first local setup, start IPFS Desktop, start `ma`, then visit
@@ -855,6 +855,13 @@ the ma maintainer. It is bootstrap help, not a trust root. Operators should
 publish Operator under their own IPNS key and set `/config/operator` to that
 `/ipns/<key-id>` path. The status page displays a warning while the default
 source remains active.
+
+Every Operator asset fetched successfully is cached under
+`$XDG_DATA_HOME/ma/operator-cache`, keyed by source and asset path. When the
+source cannot be reached, the runtime serves the last cached copy it managed to
+fetch instead of returning `operator asset not found`. Under the embedded
+content backend, `/ipfs/<cid>/…` and `/ipns/<name>/…` paths are resolved through
+`UnixFS` directory links.
 
 ### CORS policy (default-deny except allowlist)
 
