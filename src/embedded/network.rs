@@ -581,21 +581,7 @@ fn build_swarm(config: &NetworkConfig) -> Result<SwarmParts> {
         .accept(BITSWAP_PROTOCOL)
         .map_err(|_| anyhow!("the bitswap protocol is already registered"))?;
 
-    let mut bootstrap_peers = Vec::new();
-    for address in &bootstrap {
-        let peer = address.iter().find_map(|protocol| match protocol {
-            Protocol::P2p(peer) => Some(peer),
-            _ => None,
-        });
-        if let Some(peer) = peer {
-            swarm
-                .behaviour_mut()
-                .kad
-                .add_address(&peer, dialable_address(address));
-            bootstrap_peers.push(peer);
-        }
-        let _ = swarm.dial(address.clone());
-    }
+    let bootstrap_peers = add_bootstrap_peers(&mut swarm, &bootstrap);
     if let Err(error) = swarm.behaviour_mut().kad.bootstrap() {
         debug!(
             %error,
@@ -623,6 +609,27 @@ fn build_swarm(config: &NetworkConfig) -> Result<SwarmParts> {
         bootstrap_peers,
         announce,
     })
+}
+
+/// Register the bootstrap peers in the routing table and dial them, returning
+/// the peer IDs.
+fn add_bootstrap_peers(swarm: &mut Swarm<Behaviour>, bootstrap: &[Multiaddr]) -> Vec<PeerId> {
+    let mut bootstrap_peers = Vec::new();
+    for address in bootstrap {
+        let peer = address.iter().find_map(|protocol| match protocol {
+            Protocol::P2p(peer) => Some(peer),
+            _ => None,
+        });
+        if let Some(peer) = peer {
+            swarm
+                .behaviour_mut()
+                .kad
+                .add_address(&peer, dialable_address(address));
+            bootstrap_peers.push(peer);
+        }
+        let _ = swarm.dial(address.clone());
+    }
+    bootstrap_peers
 }
 
 /// The DHT key for an IPNS name: `/ipns/` + the binary peer ID.
@@ -956,7 +963,7 @@ impl SwarmState {
     }
 
     /// Record a listen address for the status endpoint, without duplicates.
-    fn remember_listen_addr(&mut self, address: &Multiaddr) {
+    fn remember_listen_addr(&self, address: &Multiaddr) {
         let mut listen = self
             .listen_addrs
             .lock()
@@ -1104,7 +1111,7 @@ impl SwarmState {
                     .pending_puts
                     .remove(&outcome.key.to_vec())
                     .map_or(1, |pending| pending.attempts);
-                self.log_publish_complete("record", outcome.key.to_vec(), attempts, swarm);
+                Self::log_publish_complete("record", outcome.key.to_vec(), attempts, swarm);
             }
             kad::QueryResult::PutRecord(Err(error)) => {
                 let (peers, routing) = peer_counts(swarm);
@@ -1115,7 +1122,7 @@ impl SwarmState {
                     .pending_provides
                     .remove(&outcome.key.to_vec())
                     .map_or(1, |pending| pending.attempts);
-                self.log_publish_complete("provider", outcome.key.to_vec(), attempts, swarm);
+                Self::log_publish_complete("provider", outcome.key.to_vec(), attempts, swarm);
             }
             kad::QueryResult::StartProviding(Err(error)) => {
                 let (peers, routing) = peer_counts(swarm);
@@ -1155,13 +1162,7 @@ impl SwarmState {
 
     /// Log a completed publication. A publication that needed retries is worth
     /// an info line: it is the only evidence that a slow DHT caught up.
-    fn log_publish_complete(
-        &self,
-        kind: &str,
-        key: Vec<u8>,
-        attempts: u32,
-        swarm: &mut Swarm<Behaviour>,
-    ) {
+    fn log_publish_complete(kind: &str, key: Vec<u8>, attempts: u32, swarm: &mut Swarm<Behaviour>) {
         let key = hex::encode(key);
         if attempts <= 1 {
             debug!(

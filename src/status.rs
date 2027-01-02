@@ -358,7 +358,7 @@ async fn handle_status_json(State(state): State<StatusState>) -> impl IntoRespon
     let runtime: Value = root_cid.map_or(Value::Null, |cid| json!({ "/": cid }));
     let ipns = did_to_ipns_path(&our_did);
     let process = process_metrics();
-    let ipfs = match ipfs_peer() {
+    let ipfs_json = match ipfs_peer() {
         Some(info) => json!({
             "peer_id": info.peer_id,
             "listen_addrs": info.listen_addrs,
@@ -374,7 +374,7 @@ async fn handle_status_json(State(state): State<StatusState>) -> impl IntoRespon
         "uptime_secs": uptime,
         "ipfs_publisher": ipfs_enabled,
         "ipfs_requests": ipfs_requests,
-        "ipfs": ipfs,
+        "ipfs": ipfs_json,
         "started_at": started_at,
         "entity_names": entity_names,
         "config_path": config_path.map(|path| path.display().to_string()),
