@@ -1098,6 +1098,11 @@ checklist using ordinary `ipfs` commands — is
 - Pinned roots are re-announced as provider records once the node has a listen
   address, because an announcement made before the listener is up carries no
   dialable address.
+- `ipfs_announce_addrs` adds external multiaddrs that are announced to IPFS
+  peers in addition to the addresses of the local interfaces — behind NAT, the
+  dialable public address (`/ip4/203.0.113.7/tcp/4011`). They are added before
+  any provider record is published, and a `/p2p/…` suffix is stripped. Only
+  useful together with a non-zero `ipfs_swarm_port`.
 - Remote pinning is specified separately: [Remote pinning](#remote-pinning).
 
 ### Seed node
@@ -1123,9 +1128,11 @@ ipfs_bootstrap_peers:
 A seed answers DHT queries, stores records published by others, and announces
 its own pinned content with its public address, so peers can fetch that content
 over Bitswap directly. It does not make NAT'd runtimes dialable (there is no
-relay reservation), and it serves only content it pins itself: it is not a
-mirror of other runtimes' DID documents or manifests. An IPNS record still lands
-on the K closest peers to its name, not necessarily on the seed.
+relay reservation); a NAT'd runtime behind a port forward can announce its
+public address with `ipfs_announce_addrs`. A seed serves only content it pins
+itself: it is not a mirror of other runtimes' DID documents or manifests. An
+IPNS record still lands on the K closest peers to its name, not necessarily on
+the seed.
 
 ---
 

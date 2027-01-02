@@ -97,7 +97,9 @@ A minimal status HTTP server runs on `127.0.0.1:5003` (configurable).
   name. Local peers are found via mDNS and dialled directly; remote peers are
   found through DHT provider records and fetched with Bitswap (a circuit relay
   client transport is present for relayed addresses, but this node does not
-  make a relay reservation of its own). DHT publications are deferred until
+  make a relay reservation of its own); a port-forwarded node behind NAT can
+  announce its dialable public address with `ipfs_announce_addrs`. DHT
+  publications are deferred until
   bootstrap completes (or 15 s), because a put issued earlier cannot reach a
   quorum. Routine store, peer and DHT events are logged at `debug`; `info` is
   limited to startup and lifecycle.
@@ -333,6 +335,7 @@ These live in `config.extra` (plain YAML keys in `ma.yaml`):
 | `ipfs_dht_mode` | string | `client` | `client` or `server` |
 | `ipfs_bootstrap_peers` | list of multiaddrs | none | Extra peers to dial and use for DHT bootstrapping, added to the public `bootstrap.libp2p.io` peers; `[]` adds none (the public peers remain) |
 | `ipfs_swarm_port` | u16 | `0` (dial-only) | TCP port to listen on for IPFS peers, e.g. `4011` (avoid Kubo's `4001`) |
+| `ipfs_announce_addrs` | list of multiaddrs | none | External multiaddrs announced to IPFS peers in addition to the local interface addresses, e.g. the dialable public address behind NAT (`/ip4/203.0.113.7/tcp/4011`); a `/p2p/…` suffix is stripped; only useful with a non-zero `ipfs_swarm_port` |
 | `ipfs_gateway_url` | string | bundled ma-core gateway (`DEFAULT_IPFS_GATEWAY_URL`) | HTTP gateway consulted for a block that neither the local store nor any IPFS peer provides; empty, `none` or `off` disables the fallback |
 | `pin_remote_file` | string | `$XDG_CONFIG_HOME/ma/pin.yaml` | Pointer to the shared remote pinning config file; relative paths resolve against the directory holding `ma.yaml` |
 

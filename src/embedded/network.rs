@@ -123,6 +123,9 @@ pub struct NetworkConfig {
     pub listen_port: u16,
     /// Answer inbound DHT queries and store third-party records.
     pub dht_server: bool,
+    /// External multiaddrs announced to IPFS peers in addition to the local
+    /// interface addresses, e.g. the dialable public address behind NAT.
+    pub announce: Vec<String>,
 }
 
 /// A handle to the running libp2p swarm task.
@@ -160,6 +163,7 @@ impl Network {
             dht = if config.dht_server { "server" } else { "client" },
             bootstrap = config.bootstrap.len(),
             listen_port = config.listen_port,
+            announce = config.announce.len(),
             "{}",
             i18n::t("embedded-network-started")
         );
@@ -441,14 +445,8 @@ fn build_swarm(
 ) -> Result<(Swarm<Behaviour>, Control, IncomingStreams, Vec<PeerId>)> {
     let keypair = Keypair::ed25519_from_bytes(config.secret)
         .map_err(|_| anyhow!("invalid Ed25519 IPNS secret for the IPFS peer identity"))?;
-    let bootstrap = config
-        .bootstrap
-        .iter()
-        .map(|raw| {
-            raw.parse::<Multiaddr>()
-                .with_context(|| format!("invalid ipfs_bootstrap_peers entry {raw:?}"))
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let bootstrap = parse_multiaddrs(&config.bootstrap, "ipfs_bootstrap_peers")?;
+    let announce = parse_multiaddrs(&config.announce, "ipfs_announce_addrs")?;
     let dht_server = config.dht_server;
 
     let mut swarm = SwarmBuilder::with_existing_identity(keypair)
@@ -501,6 +499,12 @@ fn build_swarm(
                 .with_max_negotiating_inbound_streams(64)
         })
         .build();
+
+    // Announced before any provider record is published, so a node behind NAT
+    // announces the dialable address instead of a private one.
+    for address in announce {
+        swarm.add_external_address(dialable_address(&address));
+    }
 
     let mut control = swarm.behaviour().streams.new_control();
     let incoming = control
@@ -556,6 +560,17 @@ fn dialable_address(address: &Multiaddr) -> Multiaddr {
     address
         .iter()
         .filter(|protocol| !matches!(protocol, Protocol::P2p(_)))
+        .collect()
+}
+
+/// Parse multiaddr strings from a config key, naming the key in the error.
+fn parse_multiaddrs(raw: &[String], key: &str) -> Result<Vec<Multiaddr>> {
+    raw.iter()
+        .map(|address| {
+            address
+                .parse::<Multiaddr>()
+                .with_context(|| format!("invalid {key} entry {address:?}"))
+        })
         .collect()
 }
 
@@ -1614,4 +1629,51 @@ async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<Bitsw
     BitswapMessage::decode(bytes.as_slice())
         .map(Some)
         .map_err(|error| anyhow!("invalid bitswap message: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_config(announce: Vec<String>) -> NetworkConfig {
+        NetworkConfig {
+            secret: [7u8; 32],
+            bootstrap: Vec::new(),
+            listen_port: 0,
+            dht_server: false,
+            announce,
+        }
+    }
+
+    #[test]
+    fn parse_multiaddrs_names_the_config_key_in_errors() {
+        let parsed = parse_multiaddrs(
+            &["/ip4/203.0.113.7/tcp/4011".to_string()],
+            "ipfs_announce_addrs",
+        )
+        .unwrap();
+        assert_eq!(parsed[0].to_string(), "/ip4/203.0.113.7/tcp/4011");
+
+        let error =
+            parse_multiaddrs(&["not a multiaddr".to_string()], "ipfs_announce_addrs").unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("ipfs_announce_addrs"), "{message}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn announce_addrs_become_external_addresses() {
+        let config = test_config(vec!["/ip4/203.0.113.7/tcp/4011".to_string()]);
+        let (swarm, _control, _incoming, _peers) = build_swarm(&config).expect("swarm");
+
+        let announced: Vec<String> = swarm
+            .external_addresses()
+            .map(ToString::to_string)
+            .collect();
+        assert!(
+            announced
+                .iter()
+                .any(|address| address == "/ip4/203.0.113.7/tcp/4011"),
+            "{announced:?}"
+        );
+    }
 }

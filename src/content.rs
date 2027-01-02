@@ -151,7 +151,30 @@ pub fn start_embedded_network(config: &Config, secret: &[u8; 32]) -> Result<()> 
         bootstrap: bootstrap_peers(config)?,
         listen_port,
         dht_server: node.limits().dht_server,
+        announce: announce_addrs(config)?,
     })
+}
+
+/// External multiaddrs announced to IPFS peers, from `ipfs_announce_addrs`.
+///
+/// Behind NAT this carries the dialable public address. The multiaddrs are
+/// validated when the swarm is built, not here.
+fn announce_addrs(config: &Config) -> Result<Vec<String>> {
+    let Some(extra) = config.extra.get("ipfs_announce_addrs") else {
+        return Ok(Vec::new());
+    };
+    let Some(sequence) = extra.as_sequence() else {
+        bail!("ipfs_announce_addrs must be a YAML list of multiaddrs");
+    };
+    sequence
+        .iter()
+        .map(|entry| {
+            entry
+                .as_str()
+                .map(ToString::to_string)
+                .ok_or_else(|| anyhow!("ipfs_announce_addrs entries must be multiaddr strings"))
+        })
+        .collect()
 }
 
 /// The public bootstrap peers plus any `ipfs_bootstrap_peers` from config.
@@ -429,8 +452,37 @@ impl IpnsPathResolver for DidResolver {
 
 #[cfg(test)]
 mod tests {
-    use super::gateway_url_from_config;
+    use super::{announce_addrs, gateway_url_from_config};
     use ma_core::Config;
+
+    #[test]
+    fn announce_addrs_default_to_empty() {
+        let config = Config::from_yaml_str("slug: sky\n").unwrap();
+        assert_eq!(announce_addrs(&config).unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn announce_addrs_accept_a_sequence() {
+        let config = Config::from_yaml_str(
+            "slug: sky\nipfs_announce_addrs:\n  - /ip4/203.0.113.7/tcp/4011\n",
+        )
+        .unwrap();
+        assert_eq!(
+            announce_addrs(&config).unwrap(),
+            vec!["/ip4/203.0.113.7/tcp/4011"]
+        );
+    }
+
+    #[test]
+    fn announce_addrs_reject_a_non_list_and_non_string_entries() {
+        let config =
+            Config::from_yaml_str("slug: sky\nipfs_announce_addrs: /ip4/203.0.113.7/tcp/4011\n")
+                .unwrap();
+        assert!(announce_addrs(&config).is_err());
+
+        let config = Config::from_yaml_str("slug: sky\nipfs_announce_addrs:\n  - 42\n").unwrap();
+        assert!(announce_addrs(&config).is_err());
+    }
 
     #[test]
     fn gateway_url_defaults_to_the_bundled_gateway() {
