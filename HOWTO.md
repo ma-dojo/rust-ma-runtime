@@ -75,8 +75,8 @@ unit `ma@.service` and enables the default instance `ma@ma.service`, which
 runs as the dedicated `ma` system user. The instance name is the runtime
 slug: configuration and encrypted key bundle live in `/etc/ma/<slug>.yaml`
 and `/etc/ma/<slug>.bin`, logs in `/var/log/ma/<slug>.log` and are rotated
-weekly. Use `systemctl status ma@ma` and `journalctl -u ma@ma` to inspect the
-service.
+weekly, and the embedded IPFS block store in `/var/lib/ma/ipfs`. Use
+`systemctl status ma@ma` and `journalctl -u ma@ma` to inspect the service.
 
 ### Running more than one runtime
 
@@ -95,6 +95,10 @@ like a manual first run. Two things to watch for when adding instances:
   each extra instance's YAML;
 - do not set `log_file` in the YAML: the slug already derives
   `/var/log/ma/<slug>.log`.
+
+All instances share the one content-addressed block store in
+`/var/lib/ma/ipfs`; pin files and garbage collection are serialised by a lock
+file there, so instances keep each other's pinned content alive.
 
 `make deb` uses the active Rust toolchain and skips only Debian's package
 database check. This supports a current Rust toolchain installed outside APT;

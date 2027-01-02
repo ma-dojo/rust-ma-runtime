@@ -9,10 +9,12 @@ Type=simple
 User=ma
 Group=ma
 Environment=XDG_CONFIG_HOME=/etc
-Environment=XDG_DATA_HOME=/var/log
+Environment=XDG_DATA_HOME=/var/lib
 # The instance name is the runtime slug, and the config lives in /etc/ma.
 # --slug derives /etc/ma/<slug>.bin and /var/log/ma/<slug>.log; both paths
 # are also spelled out so the unit never depends on XDG defaults alone.
+# XDG_DATA_HOME=/var/lib puts the shared embedded IPFS store in
+# /var/lib/ma/ipfs; the explicit --log-file keeps the log in /var/log/ma.
 ExecStart=/usr/bin/ma --slug %i --config /etc/ma/%i.yaml --log-file /var/log/ma/%i.log
 Restart=on-failure
 RestartSec=5s
@@ -24,7 +26,7 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=true
 ProtectSystem=full
-ReadWritePaths=/etc/ma /var/log/ma
+ReadWritePaths=/etc/ma /var/log/ma /var/lib/ma
 
 [Install]
 WantedBy=multi-user.target
