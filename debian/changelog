@@ -1,3 +1,9 @@
+ma-runtime (0.8.2) unstable; urgency=medium
+
+  * Terminate ma.yaml with a newline when it is written
+
+ -- Lars Bahner <bahner@debian.org>  Sat, 02 Jan 2027 13:00:00 +0100
+
 ma-runtime (0.8.1) unstable; urgency=medium
 
   * Enable ma@ma.service with systemctl instead of deb-systemd-helper, which

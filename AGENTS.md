@@ -15,7 +15,8 @@
 A lean daemon that exposes `/ma/inbox/0.0.1` (the obligatory actor channel)
 plus optional `/ma/ipfs/0.0.1` and `/ma/crud/0.0.1` meta-services on behalf of
 clients that cannot reach the Kubo RPC API directly (e.g. browser-based 間
-actors). It runs on a host with a Kubo daemon, derives its own `did:ma` identity
+actors). Content is served by an embedded, in-process IPFS/IPNS node by default
+(or, optionally, by a host's Kubo daemon). It derives its own `did:ma` identity
 at startup, publishes its own DID document, then handles these services over
 iroh QUIC transport:
 
@@ -48,13 +49,28 @@ A minimal status HTTP server runs on `127.0.0.1:5003` (configurable).
 - **No local protocol code.** All publish logic, validation, secret-bundle
   handling, config, ACL, and transport are provided by the `ma-core` crate.
   Local code is nothing but glue.
-- **Kubo RPC is the only IPFS backend.** The runtime always requires a running
-  Kubo daemon (`kubo_rpc_url`, default `http://127.0.0.1:5001`). Publishing,
-  DID/IPNS resolution and all content reads go through the Kubo RPC API. There
-  is no embedded IPFS node and no HTTP gateway in the runtime or in ma-core;
-  the runtime-local `src/kubo.rs` is thin glue over Kubo RPC for the raw DAG
-  block operations (`dag_put`, `dag_get`, pin management) that ma-core does not
-  re-export.
+- **Two content backends: embedded (default) and Kubo.** `ipfs_backend:
+  embedded` runs a lean, in-process IPFS/IPNS/IPLD node (`src/embedded/`): a
+  multihash block store, pins and GC, `UnixFS`, DAG-CBOR/IPLD, IPNS records, and
+  a libp2p peer speaking Bitswap (`/ipfs/bitswap/1.2.0`) and the Kademlia DHT
+  (`/ipfs/kad/1.0.0`). `ipfs_backend: kubo` keeps proxying every content
+  operation to the Kubo RPC API at `kubo_rpc_url` (default
+  `http://127.0.0.1:5001`), which is also the only mode that uses remote
+  pinning services. There is no HTTP gateway in the runtime or in ma-core;
+  `src/kubo.rs` is thin glue over Kubo RPC for the raw DAG block operations
+  (`dag_put`, `dag_get`, pin management) that ma-core does not re-export.
+  **Embedded mode never calls the Kubo RPC API**, not even as a fallback when
+  Kubo happens to run on the same host: missing blocks and IPNS records are
+  fetched from IPFS peers or fail honestly.
+- **Embedded node: lean, opt-in hosting.** Content is served over Bitswap for
+  blocks reachable from this node's own pins only (never cached foreign
+  blocks), capped at 4 MiB per block and 64 concurrent inbound streams. IPNS
+  records are replicated to the DHT (quorum 3) and the announced target CID is
+  provided. The DHT runs in **client mode by default** (`embedded_dht_mode:
+  client`): it publishes its own records/providers and queries others, but does
+  not answer inbound DHT queries or store third-party records;
+  `embedded_dht_mode: server` opts in. The peer identity is the runtime's
+  `ipns_secret_key`, so its libp2p PeerId equals its `did:ma` IPNS name.
 - **Entry/start room naming is world-profile owned.** The runtime does not
   write or interpret a manifest `start` key; `root` remains its default root
   config key (`{our_did}#root`). Lambda-ma's `#root` actor derives its
@@ -127,8 +143,9 @@ A minimal status HTTP server runs on `127.0.0.1:5003` (configurable).
   DID document is published.
 - **Own identity published at startup.** The daemon derives its `did:ma` from
   `ipns_secret_key` via `libp2p-identity`, builds a signed `Document` with
-  `did_signing_key` and `did_encryption_key`, and publishes it to Kubo before
-  accepting any connections. `ma-core` applies the configured IPFS timeout
+  `did_signing_key` and `did_encryption_key`, and publishes it through the
+  active content backend (embedded node or Kubo) before accepting any
+  connections. `ma-core` applies the configured IPFS timeout
   (`ipns_publish_timeout_secs` → `DidDocumentPublishOptions::timeout`) to every
   Kubo request of the publish, including `pin/add`. The publish is additionally
   retried with Fibonacci backoff while the failure looks transient (timeout,
@@ -235,7 +252,21 @@ follow XDG paths via ma-core:
 
 `secret_bundle_passphrase` must be set (env `MA_SECRET_BUNDLE_PASSPHRASE`, or in the YAML config).
 
-`kubo_rpc_url` defaults to `http://127.0.0.1:5001`.
+`kubo_rpc_url` defaults to `http://127.0.0.1:5001` (used by the `kubo`
+backend only).
+
+### Embedded content node keys
+
+These live in `config.extra` (plain YAML keys in `ma.yaml`):
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `ipfs_backend` | string | `embedded` | `embedded` or `kubo` |
+| `embedded_data_dir` | string | next to the log file (`$XDG_DATA_HOME/ma/ipfs`) | Shared block store, pins and local IPNS records |
+| `embedded_max_store_bytes` | u64 | 256 MiB | Quota for cached (unpinned) blocks; pinned content is exempt |
+| `embedded_dht_mode` | string | `client` | `client` or `server` |
+| `embedded_bootstrap_peers` | list of multiaddrs | public `bootstrap.libp2p.io` peers | Peers to dial and use for DHT bootstrapping; `[]` disables bootstrap |
+| `embedded_swarm_port` | u16 | `0` (dial-only) | TCP port to listen on for IPFS peers, e.g. `4011` (avoid Kubo's `4001`) |
 
 ### Config key categories
 
@@ -270,7 +301,7 @@ boundary: any installed kind can read its own config map.
 
 | Key | Type | Description |
 |-----|------|-------------|
-| `kubo_rpc_url` | string | Kubo RPC API URL (effective on next IPFS call) |
+| `kubo_rpc_url` | string | Kubo RPC API URL (effective on next IPFS call; `kubo` backend only) |
 | `kubo_key_alias` | string | IPNS key alias in Kubo |
 | `log_level` | string | Log level for the log file |
 | `log_level_stdout` | string | Log level for stdout |

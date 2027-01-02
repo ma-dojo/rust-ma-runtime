@@ -24,7 +24,7 @@ use super::{ipns, unixfs};
 pub const CODEC_DAG_CBOR: u64 = 0x71;
 
 /// The sha2-256 multihash code used by every CID the runtime creates.
-const MULTIHASH_SHA2_256: u64 = 0x12;
+pub(super) const MULTIHASH_SHA2_256: u64 = 0x12;
 
 pub struct BlockStore {
     root: PathBuf,
@@ -32,6 +32,9 @@ pub struct BlockStore {
     pins: Mutex<BTreeSet<String>>,
     named_pins: Mutex<BTreeMap<String, String>>,
     used_bytes: Mutex<u64>,
+    /// Blocks reachable from the pinned roots, computed on demand and
+    /// invalidated whenever the pin set changes.
+    reachable_cache: Mutex<Option<HashSet<Multihash<64>>>>,
 }
 
 impl BlockStore {
@@ -51,6 +54,7 @@ impl BlockStore {
             pins: Mutex::new(pins),
             named_pins: Mutex::new(named_pins),
             used_bytes: Mutex::new(used_bytes),
+            reachable_cache: Mutex::new(None),
         })
     }
 
@@ -144,6 +148,22 @@ impl BlockStore {
         Ok(hash)
     }
 
+    /// Store a block fetched from an IPFS peer after checking that its bytes
+    /// hash to the CID's multihash. Fetched blocks are cached, never pinned.
+    pub fn put_fetched_block(&self, cid: &Cid, bytes: &[u8]) -> Result<()> {
+        if cid.hash().code() != MULTIHASH_SHA2_256 {
+            bail!(
+                "cannot store block {cid}: unsupported multihash code {:#x}, only sha2-256 is supported",
+                cid.hash().code()
+            );
+        }
+        if Sha256::digest(bytes).as_slice() != cid.hash().digest() {
+            bail!("refusing to store block {cid}: its sha2-256 does not match the CID");
+        }
+        self.write_content(bytes)?;
+        Ok(())
+    }
+
     /// Store `bytes` under a CID with `codec` and return the CID string.
     pub fn put_block(&self, bytes: &[u8], codec: u64) -> Result<String> {
         let hash = self.write_content(bytes)?;
@@ -199,18 +219,27 @@ impl BlockStore {
         }
     }
 
-    /// Read a content-addressed value as raw bytes, resolving `UnixFS` files.
-    pub fn cat(&self, cid: &Cid) -> Result<Vec<u8>> {
-        let bytes = self.get_block(cid)?;
-        match cid.codec() {
-            unixfs::CODEC_DAG_PB => unixfs::read_file(&bytes, &mut |hash| {
-                let child = Cid::try_from(hash)
-                    .map_err(|e| anyhow!("invalid link CID in dag-pb node: {e}"))?;
-                self.cat(&child)
-            }),
-            unixfs::CODEC_RAW | CODEC_DAG_CBOR => Ok(bytes),
-            other => bail!("unsupported codec {other:#x} for cat"),
+    /// Whether `cid` is reachable from the pinned roots. Only pinned content is
+    /// offered to IPFS peers; cached blocks fetched for foreign lookups are
+    /// never served.
+    pub fn is_served(&self, cid: &Cid) -> bool {
+        let mut cache = self
+            .reachable_cache
+            .lock()
+            .expect("reachable cache lock poisoned");
+        if cache.is_none() {
+            *cache = Some(self.reachable_from_pins());
         }
+        cache
+            .as_ref()
+            .is_some_and(|reachable| reachable.contains(cid.hash()))
+    }
+
+    fn invalidate_reachable(&self) {
+        *self
+            .reachable_cache
+            .lock()
+            .expect("reachable cache lock poisoned") = None;
     }
 
     // ── Pins ────────────────────────────────────────────────────────────────
@@ -224,6 +253,7 @@ impl BlockStore {
         };
         if changed {
             write_pin_file(&self.root, &snapshot)?;
+            self.invalidate_reachable();
             debug!(cid, "embedded pin added");
         }
         Ok(())
@@ -240,6 +270,7 @@ impl BlockStore {
         };
         if changed {
             write_pin_file(&self.root, &snapshot)?;
+            self.invalidate_reachable();
             debug!(old, new, "embedded pin updated");
         }
         Ok(())
@@ -268,6 +299,7 @@ impl BlockStore {
         };
         if changed {
             write_named_pin_file(&self.root, &snapshot)?;
+            self.invalidate_reachable();
             debug!(name, cid, "embedded named pin set");
         }
         Ok(())
@@ -304,6 +336,7 @@ impl BlockStore {
         }
         let used = block_dir_bytes(&self.root)?;
         *self.used_bytes.lock().expect("used-bytes lock poisoned") = used;
+        self.invalidate_reachable();
         if removed > 0 {
             debug!(removed, used, "embedded block store gc removed blocks");
         }

@@ -1040,6 +1040,7 @@ impl Boot {
 
         let mut secrets = load_secret_bundle(&self.config)?;
         qa_prepare_bundle_timestamps_for_publish(&mut secrets);
+        crate::content::start_embedded_network(&self.config, &secrets.ipns_secret_key)?;
         let signing_key = secrets
             .signing_key()
             .context("failed to derive runtime signing key")?;

@@ -10,10 +10,12 @@
 pub mod ipld;
 pub mod ipns;
 pub mod limits;
+mod network;
 mod store;
 pub mod unixfs;
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{anyhow, bail, Context, Result};
 use cid::Cid;
@@ -22,6 +24,8 @@ use serde::Serialize;
 use tracing::debug;
 
 pub use limits::Limits;
+use network::Network;
+pub use network::NetworkConfig;
 use store::{BlockStore, CODEC_DAG_CBOR};
 
 /// The CID a value path such as `/ipfs/<cid>` points at.
@@ -53,15 +57,28 @@ pub fn temp_root(label: &str) -> PathBuf {
 
 /// An embedded, in-process content node rooted at a directory.
 pub struct EmbeddedNode {
-    store: BlockStore,
+    store: Arc<BlockStore>,
+    network: OnceLock<Network>,
 }
 
 impl EmbeddedNode {
-    /// Open (or create) a node rooted at `root`.
+    /// Open (or create) a node rooted at `root`. The node is local-only until
+    /// [`EmbeddedNode::enable_network`] attaches the libp2p layer.
     pub fn open(root: impl Into<PathBuf>, limits: Limits) -> Result<Self> {
         Ok(Self {
-            store: BlockStore::open(root, limits)?,
+            store: Arc::new(BlockStore::open(root, limits)?),
+            network: OnceLock::new(),
         })
+    }
+
+    /// Start the libp2p network layer: blocks and IPNS records missing from the
+    /// local store are fetched from IPFS peers, and pinned content is served
+    /// over Bitswap.
+    pub fn enable_network(&self, config: &NetworkConfig) -> Result<()> {
+        let network = Network::spawn(config, Arc::clone(&self.store))?;
+        self.network
+            .set(network)
+            .map_err(|_| anyhow!("the embedded network layer is already running"))
     }
 
     /// Directory holding blocks, pins and IPNS records.
@@ -70,7 +87,7 @@ impl EmbeddedNode {
     }
 
     /// The limits this node enforces.
-    pub const fn limits(&self) -> &Limits {
+    pub fn limits(&self) -> &Limits {
         self.store.limits()
     }
 
@@ -94,11 +111,28 @@ impl EmbeddedNode {
         self.store.put_block(bytes, CODEC_DAG_CBOR)
     }
 
-    /// Read a block's bytes from the local store.
+    /// Read a block's bytes, fetching it from IPFS peers when it is not
+    /// stored locally.
     fn read_block(&self, cid: &str) -> Result<Vec<u8>> {
-        self.store
-            .get_block(&parse_cid(cid)?)
+        self.read_block_cid(&parse_cid(cid)?)
             .with_context(|| format!("fetching {cid}"))
+    }
+
+    fn read_block_cid(&self, cid: &Cid) -> Result<Vec<u8>> {
+        match self.store.get_block(cid) {
+            Ok(bytes) => Ok(bytes),
+            Err(local_miss) => {
+                let Some(network) = self.network.get() else {
+                    return Err(local_miss);
+                };
+                let bytes = network
+                    .fetch_block_blocking(cid)
+                    .with_context(|| format!("fetching {cid} over IPFS"))?;
+                self.store.put_fetched_block(cid, &bytes)?;
+                debug!(%cid, bytes = bytes.len(), "embedded block fetched over IPFS");
+                Ok(bytes)
+            }
+        }
     }
 
     /// Fetch a `dag-cbor` block and deserialise it directly from DAG-CBOR
@@ -130,17 +164,34 @@ impl EmbeddedNode {
 
     /// Fetch content bytes (`cat`), resolving `UnixFS` files.
     pub fn cat_bytes(&self, cid: &str) -> Result<Vec<u8>> {
-        self.store.cat(&parse_cid(cid)?)
+        self.cat_cid(&parse_cid(cid)?)
+    }
+
+    fn cat_cid(&self, cid: &Cid) -> Result<Vec<u8>> {
+        let bytes = self.read_block_cid(cid)?;
+        match cid.codec() {
+            unixfs::CODEC_DAG_PB => unixfs::read_file(&bytes, &mut |hash| {
+                let child = Cid::try_from(hash)
+                    .map_err(|e| anyhow!("invalid link CID in dag-pb node: {e}"))?;
+                self.cat_cid(&child)
+            }),
+            unixfs::CODEC_RAW | CODEC_DAG_CBOR => Ok(bytes),
+            other => bail!("unsupported codec {other:#x} for cat"),
+        }
     }
 
     /// Raw block bytes for `cid` regardless of codec (Kubo's `block/get`).
-    /// Returns `Ok(None)` when the block is not in the local store.
+    /// Returns `Ok(None)` when the block is neither local nor reachable over
+    /// IPFS.
     pub fn block_bytes(&self, cid: &str) -> Result<Option<Vec<u8>>> {
         let parsed = parse_cid(cid)?;
-        if !self.store.has_block(&parsed) {
+        if self.store.has_block(&parsed) {
+            return Ok(Some(self.store.get_block(&parsed)?));
+        }
+        if self.network.get().is_none() {
             return Ok(None);
         }
-        Ok(Some(self.store.get_block(&parsed)?))
+        Ok(Some(self.read_block_cid(&parsed)?))
     }
 
     pub fn pin_add(&self, cid: &str) -> Result<()> {
@@ -178,7 +229,7 @@ impl EmbeddedNode {
             if let Some(value) = value {
                 return Ok(value_to_cid(&value));
             }
-            bail!("IPNS name {name} has no local record");
+            bail!("IPNS name {name} has no record locally or on IPFS");
         }
         bail!(
             "unsupported content path {path:?}: expected a bare CID, /ipfs/<cid> or /ipns/<name>"
@@ -200,38 +251,111 @@ impl EmbeddedNode {
         network_sequence: Option<u64>,
     ) -> Result<String> {
         let name_bytes = ipns::ipns_name_bytes_from_secret(secret)?;
-        let local_next = self
-            .store
-            .local_ipns_sequence(&name_bytes)
-            .map(|seq| seq.map_or(0, |seq| seq.saturating_add(1)))?;
+        let local_sequence = self.store.local_ipns_sequence(&name_bytes)?;
+        let network_sequence = match network_sequence {
+            Some(sequence) => Some(sequence),
+            None if local_sequence.is_none() => self.remote_ipns_sequence(&name_bytes),
+            None => None,
+        };
+        let local_next = local_sequence.map_or(0, |seq| seq.saturating_add(1));
         let network_next = network_sequence.map_or(0, |seq| seq.saturating_add(1));
         let sequence = local_next.max(network_next);
 
-        let value = format!(
-            "/ipfs/{}",
-            value_cid
-                .trim_start_matches('/')
-                .trim_start_matches("ipfs/")
-        );
+        let value = format!("/ipfs/{}", value_to_cid(value_cid));
         let validity = ipns::validity_after_now(lifetime_hours);
         let record = ipns::create_record(secret, &value, validity, sequence, ipns::DEFAULT_TTL_NS)?;
         // Self-check: never persist a record that would not verify.
         ipns::verify_record(&name_bytes, &record, time::OffsetDateTime::now_utc())
             .context("newly created IPNS record failed verification")?;
         self.store.save_local_ipns(&name_bytes, &record)?;
+        if let Some(network) = self.network.get() {
+            network.publish_ipns_blocking(&name_bytes, &record);
+            if let Ok(cid) = parse_cid(&value_to_cid(&value)) {
+                network.provide_blocking(&cid);
+            }
+        }
         let name = ma_core::ipns_from_secret(*secret)
             .context("failed to derive the IPNS name from the secret")?;
         debug!(%name, sequence, %value, "embedded IPNS record published");
         Ok(value)
     }
 
-    /// Resolve an IPNS name from locally stored records.
+    /// The highest sequence number of a valid record for `name_bytes` known on
+    /// IPFS, if any. Continues the sequence when a previous publisher (for
+    /// example Kubo) already published records but there is no local record
+    /// yet.
+    fn remote_ipns_sequence(&self, name_bytes: &[u8]) -> Option<u64> {
+        let network = self.network.get()?;
+        let records = network.ipns_records_blocking(name_bytes).ok()?;
+        let now = time::OffsetDateTime::now_utc();
+        records
+            .iter()
+            .filter_map(|bytes| ipns::verify_record(name_bytes, bytes, now).ok())
+            .map(|record| record.sequence)
+            .max()
+    }
+
+    /// Resolve an IPNS name from the local record store, falling back to the
+    /// DHT when no usable local record exists.
     pub fn resolve_ipns(&self, name: &str) -> Result<Option<String>> {
         let name_bytes = ipns::ipns_name_bytes(name)?;
-        let Some(bytes) = self.store.load_local_ipns(&name_bytes)? else {
+        let now = time::OffsetDateTime::now_utc();
+        if let Some(bytes) = self.store.load_local_ipns(&name_bytes)? {
+            match ipns::verify_record(&name_bytes, &bytes, now) {
+                Ok(record) => return Ok(Some(record.value)),
+                Err(error) => {
+                    debug!(
+                        name,
+                        error = %format!("{error:#}"),
+                        "local IPNS record is not usable; looking the name up on IPFS"
+                    );
+                }
+            }
+        }
+        let Some(network) = self.network.get() else {
             return Ok(None);
         };
-        let record = ipns::verify_record(&name_bytes, &bytes, time::OffsetDateTime::now_utc())?;
+        let records = match network.ipns_records_blocking(&name_bytes) {
+            Ok(records) => records,
+            Err(error) => {
+                debug!(
+                    name,
+                    error = %format!("{error:#}"),
+                    "IPNS lookup on IPFS failed"
+                );
+                return Ok(None);
+            }
+        };
+        let mut best: Option<(ipns::VerifiedIpnsRecord, Vec<u8>)> = None;
+        for bytes in records {
+            match ipns::verify_record(&name_bytes, &bytes, now) {
+                Ok(record) => {
+                    if best
+                        .as_ref()
+                        .is_none_or(|(current, _)| record.sequence > current.sequence)
+                    {
+                        best = Some((record, bytes));
+                    }
+                }
+                Err(error) => {
+                    debug!(
+                        name,
+                        error = %format!("{error:#}"),
+                        "ignoring invalid IPNS record from IPFS"
+                    );
+                }
+            }
+        }
+        let Some((record, bytes)) = best else {
+            return Ok(None);
+        };
+        self.store.save_local_ipns(&name_bytes, &bytes)?;
+        debug!(
+            name,
+            sequence = record.sequence,
+            value = %record.value,
+            "resolved IPNS record from IPFS"
+        );
         Ok(Some(record.value))
     }
 }
@@ -407,7 +531,7 @@ mod tests {
         let name = ma_core::ipns_from_secret([3u8; 32]).unwrap();
         let err = node.resolve_path(&format!("/ipns/{name}")).unwrap_err();
         assert!(
-            format!("{err:#}").contains("has no local record"),
+            format!("{err:#}").contains("has no record locally or on IPFS"),
             "{err:#}"
         );
 

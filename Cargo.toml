@@ -1,6 +1,6 @@
 [package]
 name = "ma-runtime"
-version = "0.8.1"
+version = "0.8.2"
 edition = "2021"
 rust-version = "1.99"
 license = "AGPL-3.0-only"
@@ -33,7 +33,9 @@ fluent = "0.17"
 blake3 = "1"
 hex = "0.4"
 ipld-core = { version = "0.4", features = ["serde"] }
+libp2p = { version = "0.57", default-features = false, features = ["tokio", "tcp", "noise", "yamux", "dns", "identify", "kad", "ed25519", "ecdsa", "secp256k1", "rsa", "macros"] }
 libp2p-identity = "0.3"
+libp2p-stream = "0.5.0-alpha"
 ma-core = { version = "^0.18", default-features = false, features = ["config", "kubo", "iroh", "acl"] }
 multibase = "0.9"
 prost = { version = "0.14", features = ["derive"] }
@@ -49,6 +51,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "tim
 tokio-cron-scheduler = { version = "0.15", features = ["english"] }
 tower-http = { version = "0.7", features = ["cors"] }
 time = { version = "0.3", features = ["std", "formatting", "parsing"] }
+unsigned-varint = "0.8"
 uuid = { version = "1", features = ["v4"] }
 tracing = "0.1"
 unic-langid = "0.9"

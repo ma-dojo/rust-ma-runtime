@@ -18,7 +18,7 @@ use noyalib::compat::serde_yaml;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
-use crate::embedded::{value_to_cid, EmbeddedNode, Limits};
+use crate::embedded::{value_to_cid, EmbeddedNode, Limits, NetworkConfig};
 use crate::startup::get_u64_setting;
 
 static EMBEDDED: OnceLock<Arc<EmbeddedNode>> = OnceLock::new();
@@ -80,6 +80,55 @@ pub fn install_backend_from_config(config: &Config) -> Result<()> {
         "content backend: embedded"
     );
     install_embedded(node)
+}
+
+/// Public IPFS bootstrap peers (`_dnsaddr.bootstrap.libp2p.io`), used when
+/// `embedded_bootstrap_peers` is not set.
+const DEFAULT_BOOTSTRAP_PEERS: &[&str] = &[
+    "/dnsaddr/bootstrap.libp2p.io/p2p/QmNnooDu7bfjPFoTZYxMNLWUQJyrVwtbZg5gBMjTezGAJN",
+    "/dnsaddr/bootstrap.libp2p.io/p2p/QmQCU2EcMqAqQPR2i9bChDtGNJchTbq5TbXJJ16u19uLTa",
+    "/dnsaddr/bootstrap.libp2p.io/p2p/QmbLHAnMoJPWSCR5Zhtx6BHJX9KiKNN6tpvbUcqanj75Nb",
+    "/dnsaddr/bootstrap.libp2p.io/p2p/QmcZf59bWwK5XFi76CZX8cbJ4BhTzzA3gU1ZjYZcYW3dwt",
+];
+
+/// Start the embedded node's libp2p network layer with the runtime's own IPNS
+/// key, so its libp2p peer ID equals its `did:ma` name.
+///
+/// `embedded_bootstrap_peers` replaces the public bootstrap list; see
+/// [`NetworkConfig`] for the other network keys.
+pub fn start_embedded_network(config: &Config, secret: &[u8; 32]) -> Result<()> {
+    let Some(node) = embedded() else {
+        return Ok(());
+    };
+    let port = get_u64_setting(config, "embedded_swarm_port", 0);
+    let listen_port =
+        u16::try_from(port).context("embedded_swarm_port must be between 0 and 65535")?;
+    node.enable_network(&NetworkConfig {
+        secret: *secret,
+        bootstrap: bootstrap_peers(config)?,
+        listen_port,
+        dht_server: node.limits().dht_server,
+    })
+}
+
+fn bootstrap_peers(config: &Config) -> Result<Vec<String>> {
+    let Some(value) = config.extra.get("embedded_bootstrap_peers") else {
+        return Ok(DEFAULT_BOOTSTRAP_PEERS
+            .iter()
+            .map(|address| (*address).to_string())
+            .collect());
+    };
+    let Some(sequence) = value.as_sequence() else {
+        bail!("embedded_bootstrap_peers must be a YAML list of multiaddrs");
+    };
+    sequence
+        .iter()
+        .map(|entry| {
+            entry.as_str().map(str::to_string).ok_or_else(|| {
+                anyhow!("embedded_bootstrap_peers entries must be multiaddr strings")
+            })
+        })
+        .collect()
 }
 
 /// Build the [`Limits`] for the embedded node from config.yaml.
@@ -289,7 +338,10 @@ fn resolve_did_embedded(node: &EmbeddedNode, did: &str) -> ma_core::Result<Docum
         .resolve_ipns(&parsed.ipns)
         .map_err(resolution_error)?
         .ok_or_else(|| {
-            resolution_error(anyhow!("IPNS name {} has no local record", parsed.ipns))
+            resolution_error(anyhow!(
+                "IPNS name {} has no record locally or on IPFS",
+                parsed.ipns
+            ))
         })?;
     let cid = value_to_cid(&value);
     let document: Document = node.dag_get_cbor(&cid).map_err(resolution_error)?;
