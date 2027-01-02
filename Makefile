@@ -51,7 +51,12 @@ audit:
 fmt-check:
 	$(CARGO) fmt --check
 
+# dpkg-buildpackage -nc never cleans, and debhelper appends to debian/files on
+# every run. Without clearing it, entries from earlier versions accumulate and
+# dpkg-genchanges fails once their artefacts have been removed from the parent
+# directory (cannot fstat ../ma-runtime_<old>_amd64.buildinfo).
 deb:
+	rm -f debian/files
 	dpkg-buildpackage -b -nc -d $(DEB_ARCH_ARGS) $(DEB_SIGN_ARGS) --changed-by="$(DEB_CHANGED_BY)"
 
 docker:
