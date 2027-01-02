@@ -16,6 +16,9 @@ Environment=XDG_DATA_HOME=/var/log
 ExecStart=/usr/bin/ma --slug %i --config /etc/ma/%i.yaml --log-file /var/log/ma/%i.log
 Restart=on-failure
 RestartSec=5s
+# Each Wasm entity holds a memfd and each IPFS peer a socket; the systemd
+# default of 1024 is too tight for a runtime with many entities.
+LimitNOFILE=65536
 UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
