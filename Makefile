@@ -12,7 +12,7 @@ DOCKER			?= docker
 DOCKER_COMPOSE	?= docker compose
 DOCKER_IMAGE	?= bahner/ma
 DOCKER_TAG		?= latest
-MA_VERSION		?=
+VERSION			?=
 DEB_CHANGED_BY	:= $(shell if [ -n "$$DEBFULLNAME" ] && [ -n "$$DEBEMAIL" ]; then printf '%s <%s>' "$$DEBFULLNAME" "$$DEBEMAIL"; else printf '%s' 'ma maintainers <maintainers@ma.invalid>'; fi)
 DEBSIGN_KEYID	?=
 DEB_SIGN_ARGS	:= $(if $(DEBSIGN_KEYID),-k$(DEBSIGN_KEYID))
@@ -20,7 +20,7 @@ DEB_SIGN_ARGS	:= $(if $(DEBSIGN_KEYID),-k$(DEBSIGN_KEYID))
 DEB_ARCH		?=
 DEB_ARCH_ARGS	:= $(if $(DEB_ARCH),-a$(DEB_ARCH))
 
-.PHONY: all clean deb distclean docker docker-image docker-push fmt-check install lint publish release test audit toolchain
+.PHONY: all check-version clean deb distclean docker docker-image docker-push fmt-check install lint publish release test audit toolchain
 
 all: $(BINARY)
 
@@ -65,7 +65,7 @@ docker-push: docker-image
 
 # Publish all i18n/*.ftl files to IPFS and write the resulting CIDs to
 # src/i18n.yaml.  Requires `ipfs` (Kubo) and `jq` to be available.
-# This file is a build input: `make release` will rebuild the binary
+# This file is a build input: `make install` will rebuild the binary
 # whenever any FTL file changes.
 src/i18n.yaml: $(wildcard i18n/*.ftl)
 	@set -e; \
@@ -96,14 +96,30 @@ install: $(RELEASE)
 publish: $(RELEASE)
 	test -f $(PUBLISH_SH) && bash $(PUBLISH_SH)
 
-release:
-	@test -n "$(MA_VERSION)" || { echo "MA_VERSION is required (for example: make release MA_VERSION=0.0.1)" >&2; exit 2; }
-	$(CARGO) build --release
-	cargo release $(MA_VERSION) --no-confirm --no-publish --execute
-	scp $(RELEASE) $(PUBLISH_HOST):$(PUBLISH_PATH).tmp
-	ssh $(PUBLISH_HOST) 'mv -f $(PUBLISH_PATH).tmp $(PUBLISH_PATH)'
-	test -f $(PUBLISH_SH) && bash $(PUBLISH_SH)
-	$(MAKE) docker-push DOCKER_TAG=$(MA_VERSION)
+# debian/changelog is the Debian package version source. `cargo release`
+# bumps Cargo.toml itself, so the version the release will produce is worked
+# out from the current crate version and VERSION, and debian/changelog must
+# already name it: 0.8.0 was tagged while the changelog still said 0.7.20.
+check-version:
+	@test -n "$(VERSION)" || { echo "VERSION is required (patch, minor, major, or x.y.z)" >&2; exit 2; }
+	@crate_version=$$($(CARGO) pkgid | cut -d@ -f2); \
+	set -- $$(printf '%s' "$$crate_version" | tr . ' '); \
+	major=$$1 minor=$$2 patch=$$3; \
+	case "$(VERSION)" in \
+		major) expected=$$((major + 1)).0.0 ;; \
+		minor) expected=$$major.$$((minor + 1)).0 ;; \
+		patch) expected=$$major.$$minor.$$((patch + 1)) ;; \
+		[0-9]*.[0-9]*.[0-9]*) expected="$(VERSION)" ;; \
+		*) echo "VERSION must be patch, minor, major, or x.y.z (got '$(VERSION)')" >&2; exit 2 ;; \
+	esac; \
+	deb_version=$$(dpkg-parsechangelog -S Version); \
+	if [ "$$deb_version" != "$$expected" ]; then \
+		echo "debian/changelog is $$deb_version, but $(VERSION) from $$crate_version releases $$expected; bump debian/changelog first" >&2; \
+		exit 2; \
+	fi
+
+release: check-version
+	cargo release $(VERSION) --no-publish --execute
 
 distclean: clean
 	rm -rf target
