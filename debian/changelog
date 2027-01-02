@@ -1,3 +1,23 @@
+ma-runtime (0.9.0) unstable; urgency=medium
+
+  * Reserve a circuit relay slot on the embedded IPFS node when it has no
+    address a peer can dial (behind NAT, or with ipfs_swarm_port: 0): relay
+    servers are found through identify on the DHT-discovered close peers, a
+    reservation is requested on the first candidate, the resulting
+    /p2p-circuit address is announced, and DCUtR upgrades the relayed
+    connection to a direct one. This is Kubo's auto-relay, so remote peers and
+    pinning services can reach a runtime behind NAT without any port
+    forwarding; a node with a public listen address or ipfs_announce_addrs
+    skips the relay search
+  * Only dialable external addresses (public IP, DNS name, /p2p-circuit) are
+    announced and published in provider records; private and loopback listen
+    addresses are no longer announced
+  * Re-announce the pinned roots whenever a new dialable address is confirmed
+    (public listen address or relay reservation), so a remote pinning service
+    can fetch the DAG from a runtime that became reachable after startup
+
+ -- Lars Bahner <bahner@debian.org>  Sat, 02 Jan 2027 19:02:00 +0100
+
 ma-runtime (0.8.7) unstable; urgency=medium
 
   * Manage embedded libp2p connections on a public DHT server: cap established
