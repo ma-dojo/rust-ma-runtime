@@ -1112,6 +1112,12 @@ checklist using ordinary `ipfs` commands — is
 - Pinned roots are re-announced as provider records once the node has a listen
   address, because an announcement made before the listener is up carries no
   dialable address.
+- A DHT publication (IPNS record or provider announcement) that fails is
+  retried with backoff (`5s, 10s, 20s, 40s`, then every `60s`) until it succeeds;
+  a pending publication is never dropped. The failure is warned about once, after
+  four failed attempts, with the `peers` (connected peers) and `routing`
+  (routing-table entries) counts; a publication that only completed after
+  retries is logged at `info`.
 - `ipfs_announce_addrs` adds external multiaddrs that are announced to IPFS
   peers in addition to the addresses of the local interfaces — behind NAT, the
   dialable public address (`/ip4/203.0.113.7/tcp/4011`). They are added before

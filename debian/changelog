@@ -4,6 +4,11 @@ ma-runtime (0.8.5) unstable; urgency=medium
     ipfs object: the libp2p PeerId in base58btc form, the listen and announce
     multiaddrs and the DHT mode, so a seed runtime's ipfs_bootstrap_peers entry
     can be read from its own status instead of its startup log
+  * Retry a DHT publication (IPNS record or provider announcement) with backoff
+    capped at 60s until it succeeds instead of giving up after four attempts, so
+    a runtime that starts before its routing table is populated still publishes;
+    warn once after four failures with the connected-peer and routing-table
+    counts, and log a publication that needed retries at info
 
  -- Lars Bahner <bahner@debian.org>  Sat, 02 Jan 2027 15:00:47 +0100
 

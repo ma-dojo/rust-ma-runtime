@@ -101,8 +101,12 @@ A minimal status HTTP server runs on `127.0.0.1:5003` (configurable).
   announce its dialable public address with `ipfs_announce_addrs`. DHT
   publications are deferred until
   bootstrap completes (or 15 s), because a put issued earlier cannot reach a
-  quorum. Routine store, peer and DHT events are logged at `debug`; `info` is
-  limited to startup and lifecycle.
+  quorum. A publication the DHT did not accept is retried with backoff capped at
+  60 s until it succeeds — it is never dropped — and a failure is warned about
+  once after four attempts, with the connected-peer and routing-table counts
+  that explain it. Routine store, peer and DHT events are logged at `debug`; `info` is
+  limited to startup and lifecycle, plus a publication that only completed
+  after retries.
 - **Entry/start room naming is world-profile owned.** The runtime does not
   write or interpret a manifest `start` key; `root` remains its default root
   config key (`{our_did}#root`). Lambda-ma's `#root` actor derives its

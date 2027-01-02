@@ -102,11 +102,19 @@ const CONNECT_WAIT: Duration = Duration::from_secs(5);
 /// Replicate an IPNS record to at least three of the closest DHT peers.
 const DHT_PUT_QUORUM: Quorum = Quorum::N(NonZeroUsize::new(3).expect("3 is non-zero"));
 
-/// How many times a failed DHT record publication is retried.
-const DHT_PUT_RETRY_ATTEMPTS: u32 = 4;
+/// Failed attempts after which a DHT publication failure is warned about.
+/// Retrying continues at [`DHT_PUBLISH_RETRY_MAX`] after the warning: the node
+/// that needs it most is the one that started before its routing table was
+/// populated.
+const DHT_PUBLISH_WARN_ATTEMPTS: u32 = 4;
 
-/// First retry delay for DHT record publication; doubles after each attempt.
-const DHT_PUT_RETRY_BASE: Duration = Duration::from_secs(5);
+/// First retry delay for DHT record and provider publication; doubles after
+/// each attempt up to [`DHT_PUBLISH_RETRY_MAX`].
+const DHT_PUBLISH_RETRY_BASE: Duration = Duration::from_secs(5);
+
+/// Cap on the retry delay. A pending publication is retried at this interval
+/// until it succeeds; it is never dropped.
+const DHT_PUBLISH_RETRY_MAX: Duration = Duration::from_secs(60);
 
 /// Wait at most this long for the first DHT bootstrap before publishing anyway.
 const DHT_READY_WAIT: Duration = Duration::from_secs(15);
@@ -707,9 +715,26 @@ struct PendingProvide {
     due: Option<tokio::time::Instant>,
 }
 
-/// Exponential backoff between DHT record replication attempts: 5s, 10s, 20s…
+/// Exponential backoff between DHT publication attempts: 5s, 10s, 20s, 40s,
+/// then every 60s.
 fn put_retry_delay(attempts: u32) -> Duration {
-    DHT_PUT_RETRY_BASE * 2u32.saturating_pow(attempts.saturating_sub(1).min(4))
+    let exponent = attempts.saturating_sub(1).min(4);
+    (DHT_PUBLISH_RETRY_BASE * 2u32.saturating_pow(exponent)).min(DHT_PUBLISH_RETRY_MAX)
+}
+
+/// Connected peers and routing-table entries, for publication diagnostics.
+///
+/// Both zero means the node has no DHT at all: either the bootstrap peers are
+/// unreachable or the host cannot reach the network.
+fn peer_counts(swarm: &mut Swarm<Behaviour>) -> (usize, usize) {
+    let peers = swarm.connected_peers().count();
+    let routing = swarm
+        .behaviour_mut()
+        .kad
+        .kbuckets()
+        .map(|bucket| bucket.num_entries())
+        .sum();
+    (peers, routing)
 }
 
 /// Mutable state of the swarm task: outstanding DHT queries and publications.
@@ -858,11 +883,20 @@ impl SwarmState {
             .map(|(key, pending)| (key.clone(), pending.value.clone()))
             .collect();
         for (key, value) in due_puts {
-            if let Some(pending) = self.pending_puts.get_mut(&key) {
-                pending.attempts += 1;
-                pending.due = None;
-            }
-            debug!(kind = "record", "{}", i18n::t("embedded-dht-retrying"));
+            let attempts = match self.pending_puts.get_mut(&key) {
+                Some(pending) => {
+                    pending.attempts += 1;
+                    pending.due = None;
+                    pending.attempts
+                }
+                None => 1,
+            };
+            debug!(
+                kind = "record",
+                attempts,
+                "{}",
+                i18n::t("embedded-dht-retrying")
+            );
             if !Self::issue_put(swarm, &key, value) {
                 self.pending_puts.remove(&key);
             }
@@ -874,11 +908,20 @@ impl SwarmState {
             .map(|(key, _)| key.clone())
             .collect();
         for key in due_provides {
-            if let Some(pending) = self.pending_provides.get_mut(&key) {
-                pending.attempts += 1;
-                pending.due = None;
-            }
-            debug!(kind = "provider", "{}", i18n::t("embedded-dht-retrying"));
+            let attempts = match self.pending_provides.get_mut(&key) {
+                Some(pending) => {
+                    pending.attempts += 1;
+                    pending.due = None;
+                    pending.attempts
+                }
+                None => 1,
+            };
+            debug!(
+                kind = "provider",
+                attempts,
+                "{}",
+                i18n::t("embedded-dht-retrying")
+            );
             if !Self::issue_provide(swarm, &key) {
                 self.pending_provides.remove(&key);
             }
@@ -1057,25 +1100,26 @@ impl SwarmState {
                 self.provider_queries.remove(&id);
             }
             kad::QueryResult::PutRecord(Ok(outcome)) => {
-                self.pending_puts.remove(&outcome.key.to_vec());
-                debug!(
-                    kind = "record",
-                    "{}",
-                    i18n::t("embedded-dht-publish-complete")
-                );
+                let attempts = self
+                    .pending_puts
+                    .remove(&outcome.key.to_vec())
+                    .map_or(1, |pending| pending.attempts);
+                self.log_publish_complete("record", outcome.key.to_vec(), attempts, swarm);
             }
-            kad::QueryResult::PutRecord(Err(error)) => self.on_put_error(&error),
+            kad::QueryResult::PutRecord(Err(error)) => {
+                let (peers, routing) = peer_counts(swarm);
+                self.on_put_error(&error, peers, routing);
+            }
             kad::QueryResult::StartProviding(Ok(outcome)) => {
-                self.pending_provides.remove(&outcome.key.to_vec());
-                debug!(
-                    kind = "provider",
-                    key = %hex::encode(outcome.key.to_vec()),
-                    "{}",
-                    i18n::t("embedded-dht-publish-complete")
-                );
+                let attempts = self
+                    .pending_provides
+                    .remove(&outcome.key.to_vec())
+                    .map_or(1, |pending| pending.attempts);
+                self.log_publish_complete("provider", outcome.key.to_vec(), attempts, swarm);
             }
             kad::QueryResult::StartProviding(Err(error)) => {
-                self.on_provide_error(&error);
+                let (peers, routing) = peer_counts(swarm);
+                self.on_provide_error(&error, peers, routing);
             }
             kad::QueryResult::RepublishRecord(Err(error)) => {
                 warn!(
@@ -1109,31 +1153,71 @@ impl SwarmState {
         }
     }
 
-    fn on_provide_error(&mut self, error: &kad::AddProviderError) {
-        let key = error.key().to_vec();
-        if let Some(pending) = self.pending_provides.get_mut(&key) {
-            if pending.attempts < DHT_PUT_RETRY_ATTEMPTS {
-                pending.due = Some(tokio::time::Instant::now() + put_retry_delay(pending.attempts));
-                debug!(
-                    kind = "provider",
-                    attempts = pending.attempts,
-                    %error,
-                    "{}",
-                    i18n::t("embedded-dht-retrying")
-                );
-                return;
-            }
-            self.pending_provides.remove(&key);
+    /// Log a completed publication. A publication that needed retries is worth
+    /// an info line: it is the only evidence that a slow DHT caught up.
+    fn log_publish_complete(
+        &self,
+        kind: &str,
+        key: Vec<u8>,
+        attempts: u32,
+        swarm: &mut Swarm<Behaviour>,
+    ) {
+        let key = hex::encode(key);
+        if attempts <= 1 {
+            debug!(
+                kind,
+                key,
+                attempts,
+                "{}",
+                i18n::t("embedded-dht-publish-complete")
+            );
+            return;
         }
-        warn!(
-            kind = "provider",
-            %error,
+        let (peers, routing) = peer_counts(swarm);
+        info!(
+            kind,
+            key,
+            attempts,
+            peers,
+            routing,
             "{}",
-            i18n::t("embedded-dht-publish-failed")
+            i18n::t("embedded-dht-publish-complete")
         );
     }
 
-    fn on_put_error(&mut self, error: &kad::PutRecordError) {
+    fn on_provide_error(&mut self, error: &kad::AddProviderError, peers: usize, routing: usize) {
+        let key = error.key().to_vec();
+        let attempts = match self.pending_provides.get_mut(&key) {
+            Some(pending) => {
+                pending.due = Some(tokio::time::Instant::now() + put_retry_delay(pending.attempts));
+                pending.attempts
+            }
+            None => DHT_PUBLISH_WARN_ATTEMPTS,
+        };
+        if attempts >= DHT_PUBLISH_WARN_ATTEMPTS {
+            warn!(
+                kind = "provider",
+                attempts,
+                peers,
+                routing,
+                %error,
+                "{}",
+                i18n::t("embedded-dht-publish-failed")
+            );
+            return;
+        }
+        debug!(
+            kind = "provider",
+            attempts,
+            peers,
+            routing,
+            %error,
+            "{}",
+            i18n::t("embedded-dht-retrying")
+        );
+    }
+
+    fn on_put_error(&mut self, error: &kad::PutRecordError, peers: usize, routing: usize) {
         let (replicated, needed) = match &error {
             kad::PutRecordError::QuorumFailed {
                 success, quorum, ..
@@ -1143,29 +1227,37 @@ impl SwarmState {
             } => (success.len(), quorum.get()),
         };
         let key = error.key().to_vec();
-        if let Some(pending) = self.pending_puts.get_mut(&key) {
-            if pending.attempts < DHT_PUT_RETRY_ATTEMPTS {
+        let attempts = match self.pending_puts.get_mut(&key) {
+            Some(pending) => {
                 pending.due = Some(tokio::time::Instant::now() + put_retry_delay(pending.attempts));
-                debug!(
-                    kind = "record",
-                    replicated,
-                    needed,
-                    attempts = pending.attempts,
-                    error = %format!("{error:#}"),
-                    "{}",
-                    i18n::t("embedded-dht-retrying")
-                );
-                return;
+                pending.attempts
             }
-            self.pending_puts.remove(&key);
+            None => DHT_PUBLISH_WARN_ATTEMPTS,
+        };
+        if attempts >= DHT_PUBLISH_WARN_ATTEMPTS {
+            warn!(
+                kind = "record",
+                replicated,
+                needed,
+                attempts,
+                peers,
+                routing,
+                error = %format!("{error:#}"),
+                "{}",
+                i18n::t("embedded-dht-publish-failed")
+            );
+            return;
         }
-        warn!(
+        debug!(
             kind = "record",
             replicated,
             needed,
+            attempts,
+            peers,
+            routing,
             error = %format!("{error:#}"),
             "{}",
-            i18n::t("embedded-dht-publish-failed")
+            i18n::t("embedded-dht-retrying")
         );
     }
 }
@@ -1719,6 +1811,16 @@ mod tests {
             dht_server: false,
             announce,
         }
+    }
+
+    #[test]
+    fn put_retry_delay_doubles_and_caps_at_a_minute() {
+        assert_eq!(put_retry_delay(1), Duration::from_secs(5));
+        assert_eq!(put_retry_delay(2), Duration::from_secs(10));
+        assert_eq!(put_retry_delay(3), Duration::from_secs(20));
+        assert_eq!(put_retry_delay(4), Duration::from_secs(40));
+        assert_eq!(put_retry_delay(5), DHT_PUBLISH_RETRY_MAX);
+        assert_eq!(put_retry_delay(100), DHT_PUBLISH_RETRY_MAX);
     }
 
     #[test]
