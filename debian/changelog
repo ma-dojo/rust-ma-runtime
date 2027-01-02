@@ -1,3 +1,20 @@
+ma-runtime (0.8.7) unstable; urgency=medium
+
+  * Manage embedded libp2p connections on a public DHT server: cap established
+    connections at 512 (448 inbound) and trim surplus connections from 448 down
+    to 384, oldest first, with a 10 s grace period and protection for
+    bootstrap, mDNS, known-good, pending-want and recently active Bitswap
+    peers, so a seed no longer pins at its connection cap and refuses its own
+    DHT dials or clients fetching its content
+  * Bound the Kademlia in-memory record store (4096 value records and provider
+    keys) and evict third-party entries oldest-first instead of refusing them,
+    so the runtime's own IPNS and provider records are never crowded out and
+    inbound overflow no longer logs MaxProvidedKeys/MaxRecords at info
+  * Clear debian/files before dpkg-buildpackage so repeated package builds do
+    not fail on stale entries from earlier versions
+
+ -- Lars Bahner <bahner@debian.org>  Sat, 02 Jan 2027 17:58:00 +0100
+
 ma-runtime (0.8.6) unstable; urgency=medium
 
   * Report the embedded IPFS peer in status.json (and on the status page) as an
