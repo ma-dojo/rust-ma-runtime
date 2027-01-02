@@ -5,6 +5,9 @@ mod bootstrap;
 mod crud;
 mod dispatch;
 mod doccache;
+// Wired into the runtime in the following commit; allow dead code until then.
+#[allow(dead_code)]
+mod embedded;
 mod entity;
 mod eventloop;
 mod i18n;

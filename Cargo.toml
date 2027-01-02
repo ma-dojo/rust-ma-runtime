@@ -14,6 +14,7 @@ path = "src/main.rs"
 anyhow = "1"
 async-trait = "0.1"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"] }
+base64 = "0.22"
 ciborium = "0.2"
 cid = "0.11"
 clap = { version = "4", features = ["derive"] }
@@ -30,18 +31,24 @@ clap = { version = "4", features = ["derive"] }
 extism = { version="^1", default-features = false, features = ["wasmtime-default-features", "http"] }
 fluent = "0.17"
 blake3 = "1"
+hex = "0.4"
+ipld-core = { version = "0.4", features = ["serde"] }
 libp2p-identity = "0.3"
 ma-core = { version = "^0.18", default-features = false, features = ["config", "kubo", "iroh", "acl"] }
+multibase = "0.9"
+prost = { version = "0.14", features = ["derive"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "multipart"] }
 serde = { version = "1", features = ["derive"] }
 serde_bytes = "0.11"
+serde_ipld_dagcbor = "0.7"
 serde_json = "1"
+sha2 = "0.10"
 noyalib = { version = "0.0.63", features = ["compat-serde-yaml"] }
 rand = "0.10"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time", "sync"] }
 tokio-cron-scheduler = { version = "0.15", features = ["english"] }
 tower-http = { version = "0.7", features = ["cors"] }
-time = { version = "0.3", features = ["std"] }
+time = { version = "0.3", features = ["std", "formatting", "parsing"] }
 uuid = { version = "1", features = ["v4"] }
 tracing = "0.1"
 unic-langid = "0.9"
