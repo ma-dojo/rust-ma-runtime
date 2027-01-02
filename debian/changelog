@@ -1,4 +1,4 @@
-ma-runtime (0.8.5) unstable; urgency=medium
+ma-runtime (0.8.6) unstable; urgency=medium
 
   * Report the embedded IPFS peer in status.json (and on the status page) as an
     ipfs object: the libp2p PeerId in base58btc form, the listen and announce
@@ -10,7 +10,7 @@ ma-runtime (0.8.5) unstable; urgency=medium
     warn once after four failures with the connected-peer and routing-table
     counts, and log a publication that needed retries at info
 
- -- Lars Bahner <bahner@debian.org>  Sat, 02 Jan 2027 15:00:47 +0100
+ -- Lars Bahner <bahner@debian.org>  Sat, 02 Jan 2027 15:29:36 +0100
 
 ma-runtime (0.8.4) unstable; urgency=medium
 
