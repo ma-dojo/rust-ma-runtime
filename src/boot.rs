@@ -879,7 +879,7 @@ impl Boot {
     /// address. Callers must handle `--gen-headless-config` before this.
     pub fn new(cli: Cli) -> Result<Self> {
         let config = Config::from_args(&cli.ma, MA_DEFAULT_SLUG)?;
-        config.init_logging()?;
+        crate::logging::init_logging(&config)?;
 
         // Compute from CLI / config.yaml only — manifest not loaded yet.
         // For runtime startup the manifest fallback is applied later.

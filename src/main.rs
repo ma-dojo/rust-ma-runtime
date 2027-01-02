@@ -12,6 +12,7 @@ mod eventloop;
 mod i18n;
 mod ipfs;
 mod kubo;
+mod logging;
 mod manifest;
 mod plugin;
 mod republish;

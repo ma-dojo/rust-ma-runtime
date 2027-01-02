@@ -54,6 +54,7 @@ time = { version = "0.3", features = ["std", "formatting", "parsing"] }
 unsigned-varint = "0.8"
 uuid = { version = "1", features = ["v4"] }
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 unic-langid = "0.9"
 # Keep in lockstep with `extism`: we pass a `wasmtime::Config` into
 # `extism::PluginBuilder::with_wasmtime_config`, so both crates must resolve
