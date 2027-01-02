@@ -61,6 +61,7 @@ entity-name-invalid = entity-namn måste vara utskrivbart UTF-8
 reserved-entity-name = entity-namn '%name%' är reserverat
 genesis-kind-owner-only = Endast en runtime-ägare får skapa en entity av typen genesis
 routing-prefix-invalid = Ogiltigt routing-prefix; använd en icke-tom sträng utan '#', '/' eller blanksteg
+boot-phase-invalid = ogiltigt boot_phase-attribut: måste vara ett icke-negativt heltal
 
 # IPv6 config
 ipv6-enabled = IPv6 aktiverat — lyssnar på både IPv4 och IPv6

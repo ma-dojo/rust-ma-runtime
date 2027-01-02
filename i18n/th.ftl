@@ -61,6 +61,7 @@ entity-name-invalid = ชื่อ entity ต้องเป็น UTF-8 ที�
 reserved-entity-name = ชื่อ entity '%name%' ถูกสงวนไว้
 genesis-kind-owner-only = มีเพียงเจ้าของ runtime เท่านั้นที่สามารถสร้าง entity ประเภท genesis ได้
 routing-prefix-invalid = คำนำหน้าการกำหนดเส้นทางไม่ถูกต้อง ใช้สตริงที่ไม่ว่างและไม่มี '#', '/' หรือช่องว่าง
+boot-phase-invalid = แอตทริบิวต์ boot_phase ไม่ถูกต้อง: ต้องเป็นจำนวนเต็มที่ไม่เป็นลบ
 
 # IPv6 config
 ipv6-enabled = เปิดใช้งาน IPv6 แล้ว — กำลังผูกกับ IPv4 และ IPv6 ทั้งสอง

@@ -61,6 +61,7 @@ entity-name-invalid = entity pavadinimas turi būti spausdinamas UTF-8
 reserved-entity-name = entity pavadinimas '%name%' yra rezervuotas
 genesis-kind-owner-only = Tik runtime savininkas gali sukurti genesis tipo entity
 routing-prefix-invalid = Neteisingas maršrutizavimo priešdėlis; naudokite netuščią eilutę be '#', '/' ar tarpų
+boot-phase-invalid = neteisingas boot_phase atributas: turi būti neneigiamas sveikasis skaičius
 
 # IPv6 config
 ipv6-enabled = IPv6 įjungtas — susieta su IPv4 ir IPv6

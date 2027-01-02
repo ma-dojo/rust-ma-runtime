@@ -271,6 +271,20 @@ async fn handle_entity_upsert(
         );
         return send_crud_i18n_error(message, reply_type, ctx, "routing-prefix-invalid").await;
     }
+    let boot_phase = match &kind_node {
+        Some(kind_node) => crate::entity::boot_phase_for(kind_node, &entity_node),
+        None => crate::entity::boot_phase_from_attributes(&entity_node.attributes)
+            .map(|phase| phase.unwrap_or(crate::entity::DEFAULT_BOOT_PHASE)),
+    };
+    if let Err(error) = boot_phase {
+        tracing::warn!(
+            name = %name,
+            error = %error,
+            "{}",
+            crate::i18n::t("boot-phase-invalid")
+        );
+        return send_crud_i18n_error(message, reply_type, ctx, "boot-phase-invalid").await;
+    }
     if let Err(error) = crate::entity::allowed_hosts_from_attributes(&entity_node.attributes) {
         return send_crud_error(
             message,

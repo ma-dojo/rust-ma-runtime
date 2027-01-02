@@ -61,6 +61,7 @@ entity-name-invalid = number di entity mester ta UTF-8 printabel
 reserved-entity-name = number di entity '%name%' ta reserva
 genesis-kind-owner-only = Solamente un dueño di runtime por krea un entity di tipo genesis
 routing-prefix-invalid = Prefijo di ruta no ta válido; usa un kadena no bashí sin '#', '/' ni spasio
+boot-phase-invalid = atributo boot_phase inválido: mester ta un número entero no negativo
 
 # IPv6 config
 ipv6-enabled = IPv6 habilitá — tá bind ku IPv4 i IPv6 tur dos

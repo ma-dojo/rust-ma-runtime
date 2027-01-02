@@ -61,6 +61,7 @@ entity-name-invalid = nem bilong entity i mas stap printable UTF-8
 reserved-entity-name = nem bilong entity '%name%' i reserved
 genesis-kind-owner-only = Ona bilong runtime tasol inap wokim entity bilong genesis kain
 routing-prefix-invalid = Routing prefix i no gutpela; yusim wanpela string i no emti na i no gat '#', '/' o spais
+boot-phase-invalid = boot_phase attribute i no stret: em i mas i stap namba olgeta i no negativ
 
 # IPv6 config
 ipv6-enabled = IPv6 i wok — em i baindim IPv4 na IPv6 tupela

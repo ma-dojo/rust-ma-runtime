@@ -61,6 +61,7 @@ entity-name-invalid = igama le-entity kufanele libe yi-UTF-8 elingashicilelwa
 reserved-entity-name = igama le-entity '%name%' ligcinelwe
 genesis-kind-owner-only = Ngumnikazi we-runtime kuphela ongadala i-entity ohlotsheni lwe-genesis
 routing-prefix-invalid = I-prefix yomzila ayivumelekile; sebenzisa intambo engenalutho ngaphandle kwe-'#', '/' noma isikhala
+boot-phase-invalid = uphawu boot_phase olungavumelekile: kufanele kube yinamba ephelele engeyona embi
 
 # IPv6 config
 ipv6-enabled = IPv6 iyasebenza — ibophezela IPv4 ne IPv6 zombili

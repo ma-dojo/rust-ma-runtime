@@ -61,6 +61,7 @@ entity-name-invalid = tên entity phải là UTF-8 có thể in được
 reserved-entity-name = tên entity '%name%' đã được đặt trước
 genesis-kind-owner-only = Chỉ chủ sở hữu runtime mới có thể tạo entity loại genesis
 routing-prefix-invalid = Tiền tố định tuyến không hợp lệ; hãy dùng chuỗi không rỗng, không chứa '#', '/' hoặc khoảng trắng
+boot-phase-invalid = thuộc tính boot_phase không hợp lệ: phải là số nguyên không âm
 
 # IPv6 config
 ipv6-enabled = IPv6 đã bật — đang liên kết cả IPv4 và IPv6

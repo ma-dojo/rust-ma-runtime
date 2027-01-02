@@ -71,6 +71,7 @@ const MESSAGE_IDS: &[&str] = &[
     "boot-minimal-manifest-not-found",
     "boot-no-config-found",
     "boot-no-root-entity",
+    "boot-phase-invalid",
     "boot-reconciled-owners-manifest-failed",
     "boot-reconciled-owners-persist-failed",
     "boot-reconciled-owners-published",

@@ -60,6 +60,7 @@ entity-name-invalid = የ entity ስም ሊታተም የሚችል UTF-8 መሆ�
 reserved-entity-name = የ entity ስም '%name%' የተጠበቀ ነው
 genesis-kind-owner-only = የ ma runtime ባለቤት ብቻ ነው የ genesis ዓይነት ሀ/ሰ መፍጠር የሚችለው
 routing-prefix-invalid = የመንገድ ቅድመ ቅጥያ ልክ ያልሆነ ነው፤ ባዶ ያልሆነ ሕብረቁምፊ ይጠቀሙ እና እሱ '#', '/' ወይም ነጭ ቦታ መያዝ የለበትም
+boot-phase-invalid = የ boot_phase ባህሪ ልክ ያልሆነ ነው፤ አሉታዊ ያልሆነ ኢንቲጀር መሆን አለበት
 
 # IPv6 config
 ipv6-enabled = IPv6 ነቅቷል — IPv4 እና IPv6 ሁለቱንም እያያዘ

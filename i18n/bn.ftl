@@ -61,6 +61,7 @@ entity-name-invalid = entity নামটি অবশ্যই মুদ্র�
 reserved-entity-name = entity নাম '%name%' সংরক্ষিত
 genesis-kind-owner-only = শুধুমাত্র ma runtime-এর মালিক genesis ধরনের entity তৈরি করতে পারেন
 routing-prefix-invalid = রাউটিং প্রিফিক্স অবৈধ; '#', '/' বা ফাঁকা জায়গা ছাড়া একটি খালি নয় এমন স্ট্রিং ব্যবহার করুন
+boot-phase-invalid = অবৈধ boot_phase অ্যাট্রিবিউট: একটি অ-ঋণাত্মক পূর্ণসংখ্যা হতে হবে
 
 # IPv6 config
 ipv6-enabled = IPv6 সক্রিয় — IPv4 এবং IPv6 উভয়ই বাঁধা হচ্ছে

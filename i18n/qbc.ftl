@@ -63,6 +63,7 @@ entity-name-invalid = fo name entity printable UTF-8 tenye
 reserved-entity-name = fo name entity '%name%' reserved da
 genesis-kind-owner-only = Onlee jom runtime can mek huunde bilong genesis kind
 routing-prefix-invalid = Routing prefix na owkwa; yas string no-empty wit no '#', '/' o spais
+boot-phase-invalid = boot_phase atribut na valid: mos bi un non-negative integer
 
 # IPv6 config
 ipv6-enabled = IPv6 go aktiv — konet bote IPv4 en IPv6

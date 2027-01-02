@@ -715,6 +715,42 @@ pub fn routing_prefix_for(kind: &KindNode, entity: &EntityNode) -> anyhow::Resul
     routing_prefix_from_attributes(&kind.attributes)
 }
 
+/// Default startup phase for Wasm entities (`attributes.boot_phase` absent).
+///
+/// `0` is reserved for native entities, `1` is the conventional room phase and
+/// `2` is everything else unless a kind/entity opts into another phase.
+pub const DEFAULT_BOOT_PHASE: u64 = 2;
+
+/// Validate `attributes.boot_phase` from one attribute map.
+///
+/// Lower phases load earlier at startup; entities sharing a phase load
+/// concurrently. Returns `Ok(None)` when the attribute is absent. The value
+/// must be a non-negative integer.
+pub fn boot_phase_from_attributes(
+    attributes: &BTreeMap<String, serde_json::Value>,
+) -> anyhow::Result<Option<u64>> {
+    let Some(value) = attributes.get("boot_phase") else {
+        return Ok(None);
+    };
+    value
+        .as_u64()
+        .map(Some)
+        .ok_or_else(|| anyhow::anyhow!("attribute 'boot_phase' must be a non-negative integer"))
+}
+
+/// Resolve the effective startup boot phase for an entity (default
+/// [`DEFAULT_BOOT_PHASE`]).
+///
+/// A kind or entity may declare `attributes.boot_phase` as a non-negative
+/// integer; the entity's own value overrides the kind's. Native entities ignore
+/// it and always load first (phase `0`).
+pub fn boot_phase_for(kind: &KindNode, entity: &EntityNode) -> anyhow::Result<u64> {
+    if let Some(phase) = boot_phase_from_attributes(&entity.attributes)? {
+        return Ok(phase);
+    }
+    Ok(boot_phase_from_attributes(&kind.attributes)?.unwrap_or(DEFAULT_BOOT_PHASE))
+}
+
 /// Whether `entity` (of `kind`) is marked as a genesis/tree-root entity —
 /// `true` if either the entity or its kind declares `"genesis": true`
 /// (entity wins on conflict). Genesis entities require an owner to create
@@ -853,9 +889,9 @@ pub struct SetBehaviourRequest {
 #[cfg(test)]
 mod tests {
     use super::{
-        allowed_hosts_from_attributes, effective_attribute, is_genesis_entity, new_message_id,
-        resolve_kind_extends, routing_prefix_for, EntityNode, Evaluator, IpldLink, KindNode,
-        KindTree, RuntimeManifest,
+        allowed_hosts_from_attributes, boot_phase_for, effective_attribute, is_genesis_entity,
+        new_message_id, resolve_kind_extends, routing_prefix_for, EntityNode, Evaluator, IpldLink,
+        KindNode, KindTree, RuntimeManifest,
     };
     use std::collections::BTreeMap;
 
@@ -1151,6 +1187,55 @@ mod tests {
             .attributes
             .insert("routing".to_string(), serde_json::json!("bad prefix"));
         assert!(routing_prefix_for(&kind, &entity).is_err());
+    }
+
+    #[test]
+    fn boot_phase_defaults_to_phase_two_when_absent() {
+        let kind = plain_kind_node();
+        let entity = plain_entity_node();
+        assert_eq!(
+            boot_phase_for(&kind, &entity).expect("default boot phase"),
+            2
+        );
+    }
+
+    #[test]
+    fn boot_phase_entity_overrides_kind() {
+        let mut kind = plain_kind_node();
+        kind.attributes
+            .insert("boot_phase".to_string(), serde_json::json!(1));
+        let mut entity = plain_entity_node();
+        entity
+            .attributes
+            .insert("boot_phase".to_string(), serde_json::json!(4));
+        assert_eq!(
+            boot_phase_for(&kind, &entity).expect("entity boot phase"),
+            4
+        );
+        let inheriting = plain_entity_node();
+        assert_eq!(
+            boot_phase_for(&kind, &inheriting).expect("kind boot phase"),
+            1
+        );
+    }
+
+    #[test]
+    fn boot_phase_rejects_non_integer_and_negative_values() {
+        for value in [
+            serde_json::json!("early"),
+            serde_json::json!(1.5),
+            serde_json::json!(true),
+            serde_json::json!(-1),
+        ] {
+            let mut kind = plain_kind_node();
+            kind.attributes
+                .insert("boot_phase".to_string(), value.clone());
+            let entity = plain_entity_node();
+            assert!(
+                boot_phase_for(&kind, &entity).is_err(),
+                "boot_phase value {value} should be rejected"
+            );
+        }
     }
 
     #[test]

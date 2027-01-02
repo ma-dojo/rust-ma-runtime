@@ -61,6 +61,7 @@ entity-name-invalid = maqaan entity UTF-8 maxxansuu danda'u ta'uu qaba
 reserved-entity-name = maqaan entity '%name%' kuufameera
 genesis-kind-owner-only = Abbaan runtime qofa entity gosa genesis uumuu danda'a
 routing-prefix-invalid = Prefixiin karaa dogoggoraa; '#', '/', yookaan bakka duwwaa malee diriirfamaa duwwaa hin taane fayyadami
+boot-phase-invalid = amaloota boot_phase hin fudhatu: lakkoofsa guutuu negatiivii hin taane ta'uu qaba
 
 # IPv6 config
 ipv6-enabled = IPv6 dandeessifame — IPv4 fi IPv6 lachuu walqabsiisa

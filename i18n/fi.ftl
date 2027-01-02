@@ -61,6 +61,7 @@ entity-name-invalid = entity-nimen täytyy olla tulostettavaa UTF-8
 reserved-entity-name = entity-nimi '%name%' on varattu
 genesis-kind-owner-only = Vain runtime-omistaja voi luoda genesis-tyyppisen entityn
 routing-prefix-invalid = Virheellinen reititysesisäliite; käytä ei-tyhjää merkkijonoa ilman '#', '/' tai välilyöntejä
+boot-phase-invalid = virheellinen boot_phase-attribuutti: sen on oltava ei-negatiivinen kokonaisluku
 
 # IPv6 config
 ipv6-enabled = IPv6 käytössä — sitoo sekä IPv4:n että IPv6:n

@@ -61,6 +61,7 @@ entity-name-invalid = nomi di entity ten di ser UTF-8 imprimivel
 reserved-entity-name = nomi di entity '%name%' ta rezervadu
 genesis-kind-owner-only = Sô proprietáriu di runtime ta pode kria un entity di tipu genesis
 routing-prefix-invalid = Prefisu di rutamentu ka validu; uza un kadea ka vaziu sen '#', '/' ô spasu
+boot-phase-invalid = atributu boot_phase inválidu: debe ser un númeru interu non negativu
 
 # IPv6 config
 ipv6-enabled = IPv6 ativadu — ligadu a IPv4 i IPv6 na mes ora

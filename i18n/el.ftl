@@ -61,6 +61,7 @@ entity-name-invalid = το όνομα entity πρέπει να είναι εκτ
 reserved-entity-name = το όνομα entity '%name%' είναι δεσμευμένο
 genesis-kind-owner-only = Μόνο ο ιδιοκτήτης του ma runtime μπορεί να δημιουργήσει entity τύπου genesis
 routing-prefix-invalid = Μη έγκυρο πρόθεμα δρομολόγησης; χρησιμοποιήστε μια μη κενή συμβολοσειρά χωρίς '#', '/' ή κενά
+boot-phase-invalid = μη έγκυρο χαρακτηριστικό boot_phase: πρέπει να είναι μη αρνητικός ακέραιος αριθμός
 
 # IPv6 config
 ipv6-enabled = Το IPv6 είναι ενεργό — δέσμευση και σε IPv4 και σε IPv6

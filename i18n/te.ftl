@@ -61,6 +61,7 @@ entity-name-invalid = entity పేరు ముద్రించదగిన U
 reserved-entity-name = entity పేరు '%name%' రిజర్వు చేయబడింది
 genesis-kind-owner-only = runtime యజమాని మాత్రమే genesis రకం entity‌ను సృష్టించగలరు
 routing-prefix-invalid = రూటింగ్ ప్రిఫిక్స్ చెల్లదు; '#', '/' లేదా ఖాళీలు లేకుండా ఖాళీ కాని స్ట్రింగ్‌ను ఉపయోగించండి
+boot-phase-invalid = చెల్లని boot_phase లక్షణం: ఋణాత్మకం కాని పూర్ణాంకం అయి ఉండాలి
 
 # IPv6 config
 ipv6-enabled = IPv6 ప్రారంభించబడింది — IPv4 మరియు IPv6 రెండింటికీ బైండ్ చేయబడుతోంది

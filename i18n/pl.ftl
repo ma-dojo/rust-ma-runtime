@@ -61,6 +61,7 @@ entity-name-invalid = nazwa entity musi być drukowalnym UTF-8
 reserved-entity-name = nazwa entity '%name%' jest zarezerwowana
 genesis-kind-owner-only = Tylko właściciel runtime može utworzyć entity typu genesis
 routing-prefix-invalid = Nieprawidłowy prefiks routingu; użyj niepustego ciągu bez '#', '/' ani białych znaków
+boot-phase-invalid = nieprawidłowy atrybut boot_phase: musi być nieujemną liczbą całkowitą
 
 # IPv6 config
 ipv6-enabled = IPv6 włączone — nasłuchuje na IPv4 i IPv6

@@ -61,6 +61,7 @@ entity-name-invalid = magaca entity waa inuu noqdaa UTF-8 la daabici karo
 reserved-entity-name = magaca entity '%name%' waa la kaydiyay
 genesis-kind-owner-only = Kaliya milkiilaha runtime ayaa abuuri kara entity nooca genesis ah
 routing-prefix-invalid = Horgalaha wadada ma saxna; isticmaal xarig aan madhneyn oo aan lahayn '#', '/' ama meel bannaan
+boot-phase-invalid = sifo boot_phase aan sax ahayn: waa inay noqotaa tiro idil aan taban ahayn
 
 # IPv6 config
 ipv6-enabled = IPv6 waxa la shiday — waxay xidhaa IPv4 iyo IPv6 labadaba

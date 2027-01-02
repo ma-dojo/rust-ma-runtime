@@ -17,6 +17,8 @@ use ma_core::config::RemotePinConfig;
 use ma_core::ipfs::ipns_key_name_for_parts;
 use noyalib::compat::serde_yaml;
 use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 
 use crate::acl::AclMap;
 use crate::content;
@@ -365,6 +367,12 @@ pub async fn apply_kinds_tree_overlay(
             return Err(anyhow!(
                 "{}: {protocol}: {error}",
                 crate::i18n::t("routing-prefix-invalid")
+            ));
+        }
+        if let Err(error) = crate::entity::boot_phase_from_attributes(&raw_kind.attributes) {
+            return Err(anyhow!(
+                "{}: {protocol}: {error}",
+                crate::i18n::t("boot-phase-invalid")
             ));
         }
         candidate_manifest
@@ -721,6 +729,137 @@ fn log_routing_prefix(
     }
 }
 
+/// Maximum number of entity plugins fetched and loaded concurrently at startup.
+///
+/// Every Wasm entity owns an OS thread and a reserved linear-memory address
+/// range, so concurrency is bounded. Entity loads are dominated by IPFS
+/// fetches and Wasm instantiation, so a small pipeline keeps startup close to
+/// the slowest entity instead of the sum of all of them, while staying within
+/// the shared content backend's request budget.
+const ENTITY_LOAD_CONCURRENCY: usize = 16;
+
+/// Shared, owned startup context handed to each concurrent entity load task.
+struct LoadEnv {
+    kubo_url: String,
+    our_did: String,
+    envelope_tx: tokio::sync::mpsc::Sender<(String, crate::entity::SendEnvelope)>,
+    registry: plugin::EntityRegistry,
+    iroh_node_id: String,
+    started_at: u64,
+    runtime_config: BTreeMap<String, String>,
+    signing_key: Arc<ma_core::SigningKey>,
+    resolver: Arc<crate::doccache::RuntimeDidResolver>,
+    native_factories: plugin::NativeFactories,
+}
+
+/// One fetched entity, ready to be loaded.
+struct LoadJob {
+    name: String,
+    node: EntityNode,
+    kind_node: Arc<KindNode>,
+}
+
+/// Result of one entity load, applied to the manifest serially afterwards.
+struct EntityLoadOutcome {
+    name: String,
+    node: EntityNode,
+    kind_node: Arc<KindNode>,
+    loaded: Option<LoadedEntity>,
+}
+
+async fn run_load_job(env: Arc<LoadEnv>, job: LoadJob) -> EntityLoadOutcome {
+    let args = LoadEntityArgs {
+        name: &job.name,
+        node: &job.node,
+        kind_node: &job.kind_node,
+        our_did: &env.our_did,
+        kubo_url: &env.kubo_url,
+        envelope_tx: env.envelope_tx.clone(),
+        registry: env.registry.clone(),
+        iroh_node_id: &env.iroh_node_id,
+        started_at: env.started_at,
+        runtime_config: &env.runtime_config,
+        signing_key: Arc::clone(&env.signing_key),
+        resolver: Arc::clone(&env.resolver),
+    };
+    let loaded = if is_native_kind(&job.kind_node) {
+        load_native_entity(args, &env.native_factories).await
+    } else {
+        load_wasm_entity(args).await
+    };
+    EntityLoadOutcome {
+        name: job.name,
+        node: job.node,
+        kind_node: job.kind_node,
+        loaded,
+    }
+}
+
+/// Load a batch of entities with bounded concurrency.
+async fn load_jobs_in_parallel(env: Arc<LoadEnv>, jobs: Vec<LoadJob>) -> Vec<EntityLoadOutcome> {
+    let gate = Arc::new(Semaphore::new(ENTITY_LOAD_CONCURRENCY));
+    let mut pending = JoinSet::new();
+    for job in jobs {
+        let env = Arc::clone(&env);
+        let gate = Arc::clone(&gate);
+        pending.spawn(async move {
+            let _permit = gate.acquire_owned().await.ok()?;
+            Some(run_load_job(env, job).await)
+        });
+    }
+    let mut outcomes = Vec::new();
+    while let Some(joined) = pending.join_next().await {
+        match joined {
+            Ok(Some(outcome)) => outcomes.push(outcome),
+            Ok(None) => {}
+            Err(error) => tracing::warn!(
+                error = %error,
+                "{}",
+                crate::i18n::t("entity-load-failed")
+            ),
+        }
+    }
+    outcomes
+}
+
+/// Fetch every manifest entity node and its kind concurrently, using the
+/// kinds already hydrated into `kind_registry`.
+async fn fetch_entity_kinds(
+    manifest: Arc<RuntimeManifest>,
+    kind_registry: KindRegistry,
+    kubo_url: Arc<str>,
+    entries: Vec<(String, IpldLink)>,
+) -> Vec<(String, EntityNode, Arc<KindNode>)> {
+    let gate = Arc::new(Semaphore::new(ENTITY_LOAD_CONCURRENCY));
+    let mut pending = JoinSet::new();
+    for (name, link) in entries {
+        let manifest = Arc::clone(&manifest);
+        let kind_registry = kind_registry.clone();
+        let kubo_url = Arc::clone(&kubo_url);
+        let gate = Arc::clone(&gate);
+        pending.spawn(async move {
+            let _permit = gate.acquire_owned().await.ok()?;
+            load_entity_and_kind(&manifest, &kind_registry, &kubo_url, &name, &link)
+                .await
+                .map(|(node, kind_node)| (name, node, kind_node))
+        });
+    }
+    let mut fetched = Vec::new();
+    while let Some(joined) = pending.join_next().await {
+        match joined {
+            Ok(Some(item)) => fetched.push(item),
+            Ok(None) => {}
+            Err(error) => tracing::warn!(
+                error = %error,
+                "{}",
+                crate::i18n::t("bootstrap-entity-registry-fetch-failed")
+            ),
+        }
+    }
+    fetched.sort_by(|a, b| a.0.cmp(&b.0));
+    fetched
+}
+
 pub async fn load_entities(args: LoadEntitiesArgs<'_>) -> (usize, Option<String>) {
     let LoadEntitiesArgs {
         root_cid,
@@ -736,7 +875,7 @@ pub async fn load_entities(args: LoadEntitiesArgs<'_>) -> (usize, Option<String>
         signing_key,
         resolver,
     } = args;
-    let mut manifest = match content::dag_get::<RuntimeManifest>(kubo_url, root_cid).await {
+    let manifest = match content::dag_get::<RuntimeManifest>(kubo_url, root_cid).await {
         Ok(m) => m,
         Err(e) => {
             tracing::error!(
@@ -749,45 +888,93 @@ pub async fn load_entities(args: LoadEntitiesArgs<'_>) -> (usize, Option<String>
         }
     };
 
-    let kind_count = hydrate_kind_registry(&manifest, kubo_url, kind_registry).await;
+    let kubo_url: Arc<str> = Arc::from(kubo_url);
+    let manifest = Arc::new(manifest);
+    let kind_count =
+        hydrate_kind_registry(Arc::clone(&manifest), Arc::clone(&kubo_url), kind_registry).await;
     tracing::info!(count = %kind_count, "{}", crate::i18n::t("bootstrap-kind-registry-hydrated"));
     let runtime_config = crate::crud::config::public_plugin_config(&manifest, daemon_config);
 
+    let mut entries: Vec<(String, IpldLink)> = manifest
+        .entities
+        .iter()
+        .map(|(name, link)| (name.clone(), link.clone()))
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let fetched = fetch_entity_kinds(
+        Arc::clone(&manifest),
+        kind_registry.clone(),
+        Arc::clone(&kubo_url),
+        entries,
+    )
+    .await;
+
+    let env = Arc::new(LoadEnv {
+        kubo_url: kubo_url.to_string(),
+        our_did: our_did.to_string(),
+        envelope_tx,
+        registry: registry.clone(),
+        iroh_node_id: iroh_node_id.to_string(),
+        started_at,
+        runtime_config,
+        signing_key,
+        resolver,
+        native_factories: native_factories.clone(),
+    });
+
+    // Native entities (`#scheduler`) first, then Wasm entities phase by phase.
+    // Every phase is a barrier: all entities in an earlier phase are registered
+    // before any entity in a later phase runs `:init` (rooms before agents).
+    // Within a phase entities load concurrently.
+    let mut native_jobs = Vec::new();
+    let mut phases: BTreeMap<u64, Vec<LoadJob>> = BTreeMap::new();
+    for (name, node, kind_node) in fetched {
+        let job = LoadJob {
+            name,
+            node,
+            kind_node,
+        };
+        if is_native_kind(&job.kind_node) {
+            native_jobs.push(job);
+        } else {
+            match crate::entity::boot_phase_for(&job.kind_node, &job.node) {
+                Ok(phase) => phases.entry(phase).or_default().push(job),
+                Err(error) => {
+                    tracing::warn!(
+                        name = %job.name,
+                        error = %error,
+                        "{}",
+                        crate::i18n::t("boot-phase-invalid")
+                    );
+                    phases
+                        .entry(crate::entity::DEFAULT_BOOT_PHASE)
+                        .or_default()
+                        .push(job);
+                }
+            }
+        }
+    }
+    let mut outcomes = load_jobs_in_parallel(Arc::clone(&env), native_jobs).await;
+    for (_, jobs) in phases {
+        outcomes.extend(load_jobs_in_parallel(Arc::clone(&env), jobs).await);
+    }
+    outcomes.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let mut manifest = Arc::try_unwrap(manifest).unwrap_or_else(|arc| (*arc).clone());
     let mut loaded = 0usize;
     let mut manifest_updated = false;
     let mut routing_prefixes: HashMap<String, String> = HashMap::new();
-    for (name, link) in manifest.entities.clone() {
-        let Some((node, kind_node)) = load_entity_and_kind(&manifest, kubo_url, &name, &link).await
-        else {
-            continue;
-        };
-
-        log_routing_prefix(&mut routing_prefixes, &name, &kind_node, &node);
-
-        let load = LoadEntityArgs {
-            name: &name,
-            node: &node,
-            kind_node: &kind_node,
-            our_did,
-            kubo_url,
-            envelope_tx: envelope_tx.clone(),
-            registry: registry.clone(),
-            iroh_node_id,
-            started_at,
-            runtime_config: &runtime_config,
-            signing_key: std::sync::Arc::clone(&signing_key),
-            resolver: std::sync::Arc::clone(&resolver),
-        };
-
-        let load_result = if is_native_kind(&kind_node) {
-            load_native_entity(load, native_factories).await
-        } else {
-            load_wasm_entity(load).await
-        };
-
-        if let Some(result) = load_result {
+    for outcome in outcomes {
+        log_routing_prefix(
+            &mut routing_prefixes,
+            &outcome.name,
+            &outcome.kind_node,
+            &outcome.node,
+        );
+        if let Some(result) = outcome.loaded {
             if let Some(new_link) = result.initialised_link {
-                manifest.entities.insert(name.clone(), new_link);
+                manifest.entities.insert(outcome.name.clone(), new_link);
                 manifest_updated = true;
             }
             loaded += 1;
@@ -800,9 +987,9 @@ pub async fn load_entities(args: LoadEntitiesArgs<'_>) -> (usize, Option<String>
 
     // Publish updated manifest and swap the local root pin. Remote publication
     // is handled by explicit `#root:publish` or the periodic republish task.
-    match content::dag_put(kubo_url, &manifest).await {
+    match content::dag_put(&kubo_url, &manifest).await {
         Ok(new_root) => {
-            if let Err(e) = content::pin_update(kubo_url, root_cid, &new_root).await {
+            if let Err(e) = content::pin_update(&kubo_url, root_cid, &new_root).await {
                 tracing::warn!(old = %root_cid, new = %new_root, error = %e, "{}", crate::i18n::t("bootstrap-lifecycle-manifest-pin-update-failed"));
             }
             tracing::info!(root_cid = %new_root, "{}", crate::i18n::t("bootstrap-lifecycle-manifest-published"));
@@ -816,35 +1003,59 @@ pub async fn load_entities(args: LoadEntitiesArgs<'_>) -> (usize, Option<String>
 }
 
 async fn hydrate_kind_registry(
-    manifest: &RuntimeManifest,
-    kubo_url: &str,
+    manifest: Arc<RuntimeManifest>,
+    kubo_url: Arc<str>,
     registry: &KindRegistry,
 ) -> usize {
-    let mut loaded = 0usize;
+    let gate = Arc::new(Semaphore::new(ENTITY_LOAD_CONCURRENCY));
+    let mut pending = JoinSet::new();
     for (protocol, link) in manifest.kinds.iter_protocols() {
-        let raw_kind: KindNode = match content::dag_get(kubo_url, &link.cid).await {
-            Ok(k) => k,
-            Err(e) => {
-                tracing::warn!(protocol = %protocol, cid = %link.cid, error = %e, "{}", crate::i18n::t("bootstrap-kind-registry-fetch-log-failed"));
-                continue;
-            }
-        };
-        let kind_node = if raw_kind.extends.is_some() {
-            match crate::entity::resolve_kind_extends(kubo_url, manifest, raw_kind).await {
+        let manifest = Arc::clone(&manifest);
+        let kubo_url = Arc::clone(&kubo_url);
+        let gate = Arc::clone(&gate);
+        let cid = link.cid.clone();
+        pending.spawn(async move {
+            let _permit = gate.acquire_owned().await.ok()?;
+            let raw_kind: KindNode = match content::dag_get(&kubo_url, &cid).await {
                 Ok(k) => k,
                 Err(e) => {
-                    tracing::warn!(
-                        protocol = %protocol,
-                        error = %e,
-                        "{}",
-                        crate::i18n::t("bootstrap-kind-registry-extends-failed")
-                    );
-                    continue;
+                    tracing::warn!(protocol = %protocol, cid = %cid, error = %e, "{}", crate::i18n::t("bootstrap-kind-registry-fetch-log-failed"));
+                    return None;
                 }
-            }
-        } else {
-            raw_kind
-        };
+            };
+            let kind_node = if raw_kind.extends.is_some() {
+                match crate::entity::resolve_kind_extends(&kubo_url, &manifest, raw_kind).await {
+                    Ok(k) => k,
+                    Err(e) => {
+                        tracing::warn!(
+                            protocol = %protocol,
+                            error = %e,
+                            "{}",
+                            crate::i18n::t("bootstrap-kind-registry-extends-failed")
+                        );
+                        return None;
+                    }
+                }
+            } else {
+                raw_kind
+            };
+            Some((protocol, kind_node))
+        });
+    }
+    let mut hydrated = Vec::new();
+    while let Some(joined) = pending.join_next().await {
+        match joined {
+            Ok(Some(item)) => hydrated.push(item),
+            Ok(None) => {}
+            Err(error) => tracing::warn!(
+                error = %error,
+                "{}",
+                crate::i18n::t("bootstrap-kind-registry-fetch-log-failed")
+            ),
+        }
+    }
+    let mut loaded = 0usize;
+    for (protocol, kind_node) in hydrated {
         registry.write().await.insert(protocol, Arc::new(kind_node));
         loaded += 1;
     }
@@ -853,10 +1064,11 @@ async fn hydrate_kind_registry(
 
 async fn load_entity_and_kind(
     manifest: &RuntimeManifest,
+    kind_registry: &KindRegistry,
     kubo_url: &str,
     name: &str,
     link: &IpldLink,
-) -> Option<(EntityNode, KindNode)> {
+) -> Option<(EntityNode, Arc<KindNode>)> {
     let node: EntityNode = match content::dag_get(kubo_url, &link.cid).await {
         Ok(n) => n,
         Err(e) => {
@@ -870,6 +1082,14 @@ async fn load_entity_and_kind(
             return None;
         }
     };
+
+    // Reuse the kind hydrated into the registry, so entities sharing a kind
+    // do not each refetch and re-resolve it. Fall back to fetching when
+    // hydration could not load it.
+    let hydrated_kind = kind_registry.read().await.get(&node.kind).cloned();
+    if let Some(kind_node) = hydrated_kind {
+        return Some((node, kind_node));
+    }
 
     let Some(kind_link) = manifest.kinds.get_protocol(&node.kind).cloned() else {
         tracing::warn!(
@@ -914,7 +1134,7 @@ async fn load_entity_and_kind(
         raw_kind
     };
 
-    Some((node, kind_node))
+    Some((node, Arc::new(kind_node)))
 }
 
 fn is_native_kind(kind_node: &KindNode) -> bool {

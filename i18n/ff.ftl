@@ -61,6 +61,7 @@ entity-name-invalid = innde entity ngoodha UTF-8 e bindateji
 reserved-entity-name = innde entity '%name%' ndi dokkaa
 genesis-kind-owner-only = Ko jom runtime tan waawi tagude huunde e juuɗe genesis
 routing-prefix-invalid = Prefixal laawol ina bonni; huutoro kelme ɗe ɓe kubaa, to alaa '#', '/' walla nokkuuji ɓowɗi
+boot-phase-invalid = sifa boot_phase mo laaɓtaani: ina foti wonde limoore timmunde wonaa ustunde
 
 # IPv6 config
 ipv6-enabled = IPv6 heɓii — jokku IPv4 e IPv6 ɗiɗi

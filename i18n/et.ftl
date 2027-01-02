@@ -61,6 +61,7 @@ entity-name-invalid = entity nimi peab olema prinditav UTF-8
 reserved-entity-name = entity nimi '%name%' on reserveeritud
 genesis-kind-owner-only = Ainult runtime omanik tohib luua genesis-tüüpi olemi
 routing-prefix-invalid = Vigane marsruutimise eesliide; kasutage mitte-tühja stringi ilma '#', '/' või tühikuteta
+boot-phase-invalid = vigane boot_phase-atribuut: peab olema mittenegatiivne täisarv
 
 # IPv6 config
 ipv6-enabled = IPv6 on lubatud — seob nii IPv4 kui ka IPv6

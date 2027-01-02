@@ -443,6 +443,34 @@ Scheduled dispatch resolves a routed target to the owning host while keeping
 the target fragment in `msg.to`. Correlated replies to `#scheduler` are treated
 as acknowledgements and logged on error, never as schedule registrations.
 
+### Startup load phases (`boot_phase` attribute)
+
+At startup every entity node and its kind is fetched concurrently, then
+entities load in phases. Native entities (`#scheduler`) always load first, in
+phase `0`. Wasm entities are grouped by their effective `boot_phase` integer
+and phases load in ascending order; each phase is a barrier, so every entity in
+an earlier phase is registered before any entity in a later phase runs `:init`.
+Entities within one phase load concurrently. The default Wasm phase is `2`;
+phase `1` is the conventional room phase:
+
+| Phase | Contents |
+|-------|----------|
+| `0` | native entities (implicit; ignores `boot_phase`) |
+| `1` | rooms (`boot_phase: 1`) |
+| `2` | everything else (default) |
+
+A kind or entity may declare `boot_phase` in its attributes; the entity's own
+value overrides the kind's:
+
+```yaml
+attributes:
+  boot_phase: 1      # rooms: loaded before the default phase 2
+```
+
+The value must be a non-negative integer; other values are rejected on
+kind/entity CRUD upsert and kind overlays. At startup an invalid value is
+logged and falls back to phase `2`. Native entities ignore `boot_phase`.
+
 ### Per-entity HTTP allowlist (`allowed_hosts` attribute)
 
 An entity may declare the host allowlist for Extism's built-in HTTP client in

@@ -61,6 +61,7 @@ entity-name-invalid = di entity name haffi be printable UTF-8
 reserved-entity-name = di entity name '%name%' reserved
 genesis-kind-owner-only = Ongle a runtime Owner can mek a entity a genesis kind
 routing-prefix-invalid = Routing prefix nuh valid; use a non-empty string widout '#', '/' or space
+boot-phase-invalid = invalid boot_phase attribute: must be a non-negative whole number
 
 # IPv6 config
 ipv6-enabled = IPv6 enable — a bind IPv4 an IPv6 baat

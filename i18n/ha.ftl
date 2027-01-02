@@ -61,6 +61,7 @@ entity-name-invalid = sunan entity dole ne ya kasance UTF-8 da za a buga
 reserved-entity-name = sunan entity '%name%' ya keɓe
 genesis-kind-owner-only = Sai mai shi na runtime zai iya ƙirƙiri entity na nau'in genesis
 routing-prefix-invalid = Kariyar hanya ba ta da inganci; yi amfani da kirtani mara sarari ba tare da '#', '/' ko sarari ba
+boot-phase-invalid = sifa boot_phase mara kyau: dole ne ta kasance lamba cikakkiya marar ragi
 
 # IPv6 config
 ipv6-enabled = An kunna IPv6 — yana ɗaurewa IPv4 da IPv6

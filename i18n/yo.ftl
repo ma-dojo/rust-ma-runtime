@@ -165,6 +165,7 @@ crud-message-rejected = Ifiranṣẹ CRUD ti kọ
 inbox-message-rejected = Ifiranṣẹ inbox ti kọ
 genesis-kind-owner-only = Oniwun runtime nikan le ṣẹda entity ti genesis kind
 routing-prefix-invalid = Aṣa ipa-ọ̀nà kò tọ́; lo okun ti kò ṣofo láìsí '#', '/' tàbí àyè
+boot-phase-invalid = ànímọ́ boot_phase kò tọ́: gbọ́dọ̀ jẹ́ nọ́mbà odidi tí kì í ṣe odi
 
 runtime-root-published = Gbingbong runtime ti wà jáde sí IPNS
 runtime-root-publish-failed = Kuna lati tẹjade gbingbong runtime sí IPNS

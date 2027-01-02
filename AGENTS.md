@@ -86,6 +86,15 @@ A minimal status HTTP server runs on `127.0.0.1:5003` (configurable).
   `[:error, reason]` reply sets it to `Error` (plugin still dispatchable for
   debug). `Stopped` is written to the manifest on clean shutdown only.
   Kinds without `init` in their API skip the call and start `Running` directly.
+- **Parallel, phased entity startup.** All manifest entity nodes and kinds are
+  fetched concurrently, then entities load in phases with bounded concurrency:
+  native entities first (phase `0`, e.g. `#scheduler`), then Wasm entities
+  grouped by the effective `attributes.boot_phase` non-negative integer in
+  ascending order (entity overrides kind, default `2`; phase `1` is the
+  conventional room phase). Each phase is a barrier so earlier phases are fully
+  in `entity_registry` before later phases run `:init` (e.g. rooms before
+  agents). Invalid `boot_phase` values are rejected on kind/entity CRUD upsert
+  and kind overlays, and logged with a fallback to phase `2` at startup.
 - **No lifecycle shortcuts for native entities.** `Evaluator::Native` means the
   implementation is compiled into the runtime; it does **not** mean the entity
   may bypass manifest loading, lifecycle stages, per-entity queues, ACLs, state

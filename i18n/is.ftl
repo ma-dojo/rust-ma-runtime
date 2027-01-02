@@ -61,6 +61,7 @@ entity-name-invalid = entity-nafnið verður að vera prentanlegt UTF-8
 reserved-entity-name = entity-nafnið '%name%' er frátekið
 genesis-kind-owner-only = Aðeins eigandi runtime má búa til entity af tegundinni genesis
 routing-prefix-invalid = Ógildt leiðarpóstfesta; notaðu ótóman streng án '#', '/' eða bila
+boot-phase-invalid = ógilt boot_phase-eigindi: verður að vera óneikvæð heiltala
 
 # IPv6 config
 ipv6-enabled = IPv6 virkjað — bindar bæði IPv4 og IPv6

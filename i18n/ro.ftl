@@ -61,6 +61,7 @@ entity-name-invalid = numele entității trebuie să fie UTF-8 imprimabil
 reserved-entity-name = numele entității '%name%' este rezervat
 genesis-kind-owner-only = Doar un proprietar runtime poate crea un entity de tip genesis
 routing-prefix-invalid = Prefix de rutare nevalid; folosiți un șir nevid fără '#', '/' sau spații
+boot-phase-invalid = atribut boot_phase nevalid: trebuie să fie un număr întreg nenegativ
 
 # IPv6 config
 ipv6-enabled = IPv6 activat — leagă atât IPv4, cât și IPv6

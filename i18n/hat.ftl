@@ -61,6 +61,7 @@ entity-name-invalid = non entity a dwe UTF-8 ki ka enprime
 reserved-entity-name = non entity '%name%' rezerve
 genesis-kind-owner-only = Se sèlman yon pwopriyetè runtime ki ka kreye yon entity kalite genesis
 routing-prefix-invalid = Prefiks routage a pa valab; sèvi ak yon chèn ki pa vid san '#', '/' ni espas
+boot-phase-invalid = atribi boot_phase pa valab: fèt pou li se yon nonb antye pa negatif
 
 # IPv6 config
 ipv6-enabled = IPv6 aktive — konekte tou de IPv4 ak IPv6
