@@ -527,6 +527,12 @@ The JSON object contains:
   "uptime_secs": 42,
   "ipfs_publisher": true,
   "ipfs_requests": 0,
+  "ipfs": {
+    "peer_id": "12D3KooW…",
+    "listen_addrs": ["/ip4/203.0.113.7/tcp/4011"],
+    "announce_addrs": ["/ip4/203.0.113.7/tcp/4011"],
+    "dht_mode": "server"
+  },
   "started_at": 1234567890
 }
 ```

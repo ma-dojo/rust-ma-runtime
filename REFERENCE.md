@@ -893,6 +893,12 @@ status_cors_allowed_origins:
   "uptime_secs": 42,
   "ipfs_publisher": true,
   "ipfs_requests": 0,
+  "ipfs": {
+    "peer_id": "12D3KooW…",
+    "listen_addrs": ["/ip4/203.0.113.7/tcp/4011"],
+    "announce_addrs": ["/ip4/203.0.113.7/tcp/4011"],
+    "dht_mode": "server"
+  },
   "started_at": 1234567890,
   "entity_names": ["greeter", "counter"],
   "runtime": {"/": "bafyreiXXXX"},
@@ -910,6 +916,14 @@ status_cors_allowed_origins:
   }
 }
 ```
+
+`ipfs` describes the embedded IPFS peer and is `null` when the network layer is
+not running (e.g. the Kubo backend). `peer_id` is the libp2p `PeerId` in its
+base58btc form: it is the `/p2p/<peer-id>` part of an `ipfs_bootstrap_peers`
+multiaddr on another runtime. The `did` and `ipns` fields are the same key in
+base36 IPNS form and are not accepted after `/p2p/`. `listen_addrs` are the
+addresses the swarm reported as listening; `announce_addrs` are the multiaddrs
+configured with `ipfs_announce_addrs`.
 
 ---
 

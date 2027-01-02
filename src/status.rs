@@ -18,6 +18,7 @@ use tracing::{info, warn};
 
 use crate::acl::SharedAcl;
 use crate::crud::config::DEFAULT_OPERATOR_SOURCE;
+use crate::embedded::PeerInfo;
 use crate::entity::RuntimeManifest;
 
 const OPERATOR_CONFIG_KEY: &str = "operator";
@@ -179,6 +180,7 @@ struct IndexView {
     ipfs_requests: u64,
     uptime: u64,
     ipfs_enabled: bool,
+    ipfs_peer: Option<PeerInfo>,
     entity_names: Vec<String>,
     root_cid: Option<String>,
     owners: Vec<String>,
@@ -243,6 +245,7 @@ th{{background:#222}}a{{color:#7cf}}.trust-warning{{border:1px solid #d99b32;pad
 <tr><td>Uptime (seconds)</td><td>{uptime}</td></tr>
 <tr><td>IPFS publisher</td><td>{ipfs_status}</td></tr>
 <tr><td>IPFS publish requests</td><td>{ipfs_requests}</td></tr>
+<tr><td>IPFS peer</td><td>{ipfs_peer_html}</td></tr>
 
 <tr><td>Entities</td><td>{entities_html}</td></tr>
 <tr><td>Runtime</td><td>{root_cid_html}</td></tr>
@@ -263,6 +266,7 @@ th{{background:#222}}a{{color:#7cf}}.trust-warning{{border:1px solid #d99b32;pad
             our_did = self.our_did,
             endpoint_id = self.endpoint_id,
             ipfs_requests = self.ipfs_requests,
+            ipfs_peer_html = format_peer_info(self.ipfs_peer.as_ref()),
             uptime = self.uptime,
             pid = process.pid,
             threads = format_opt_count(process.threads),
@@ -310,6 +314,7 @@ async fn handle_index(State(state): State<StatusState>) -> impl IntoResponse {
         ipfs_requests,
         uptime,
         ipfs_enabled,
+        ipfs_peer: ipfs_peer(),
         entity_names,
         root_cid,
         owners,
@@ -353,6 +358,15 @@ async fn handle_status_json(State(state): State<StatusState>) -> impl IntoRespon
     let runtime: Value = root_cid.map_or(Value::Null, |cid| json!({ "/": cid }));
     let ipns = did_to_ipns_path(&our_did);
     let process = process_metrics();
+    let ipfs = match ipfs_peer() {
+        Some(info) => json!({
+            "peer_id": info.peer_id,
+            "listen_addrs": info.listen_addrs,
+            "announce_addrs": info.announce_addrs,
+            "dht_mode": info.dht_mode,
+        }),
+        None => Value::Null,
+    };
     let body = json!({
         "did": our_did,
         "ipns": ipns,
@@ -360,6 +374,7 @@ async fn handle_status_json(State(state): State<StatusState>) -> impl IntoRespon
         "uptime_secs": uptime,
         "ipfs_publisher": ipfs_enabled,
         "ipfs_requests": ipfs_requests,
+        "ipfs": ipfs,
         "started_at": started_at,
         "entity_names": entity_names,
         "config_path": config_path.map(|path| path.display().to_string()),
@@ -390,6 +405,37 @@ async fn handle_status_json(State(state): State<StatusState>) -> impl IntoRespon
 fn did_to_ipns_path(did: &str) -> Option<String> {
     let identity = did.strip_prefix("did:ma:")?;
     Some(format!("/ipns/{identity}"))
+}
+
+/// The embedded IPFS peer's identity and addresses, or `None` when the runtime
+/// is not running the embedded network layer (e.g. the Kubo backend).
+fn ipfs_peer() -> Option<PeerInfo> {
+    crate::content::embedded().and_then(|node| node.peer_info())
+}
+
+fn format_peer_info(peer: Option<&PeerInfo>) -> String {
+    let Some(peer) = peer else {
+        return "<em>not running</em>".to_string();
+    };
+    format!(
+        "peer_id <code>{}</code><br>listen {}<br>announce {}<br>dht {}",
+        peer.peer_id,
+        format_addrs(&peer.listen_addrs),
+        format_addrs(&peer.announce_addrs),
+        peer.dht_mode,
+    )
+}
+
+fn format_addrs(addrs: &[String]) -> String {
+    if addrs.is_empty() {
+        "<em>none</em>".to_string()
+    } else {
+        addrs
+            .iter()
+            .map(|address| format!("<code>{address}</code>"))
+            .collect::<Vec<_>>()
+            .join("<br>")
+    }
 }
 
 async fn manifest_config_string(
@@ -894,10 +940,31 @@ pub async fn bootstrap_minimal_manifest(
 #[cfg(test)]
 mod tests {
     use super::{
-        default_config_string, gateway_bytes, normalize_operator_source, operator_asset_path,
-        operator_source_trust_notice, OperatorCache, OPERATOR_CONFIG_KEY,
+        default_config_string, format_peer_info, gateway_bytes, normalize_operator_source,
+        operator_asset_path, operator_source_trust_notice, OperatorCache, OPERATOR_CONFIG_KEY,
     };
     use crate::crud::config::DEFAULT_OPERATOR_SOURCE;
+    use crate::embedded::PeerInfo;
+
+    #[test]
+    fn format_peer_info_reports_none_when_the_network_is_not_running() {
+        assert_eq!(format_peer_info(None), "<em>not running</em>");
+    }
+
+    #[test]
+    fn format_peer_info_lists_the_peer_id_and_addresses() {
+        let peer = PeerInfo {
+            peer_id: "12D3KooWExample".to_string(),
+            listen_addrs: vec!["/ip4/203.0.113.7/tcp/4011".to_string()],
+            announce_addrs: Vec::new(),
+            dht_mode: "server",
+        };
+        let rendered = format_peer_info(Some(&peer));
+        assert!(rendered.contains("12D3KooWExample"), "{rendered}");
+        assert!(rendered.contains("/ip4/203.0.113.7/tcp/4011"), "{rendered}");
+        assert!(rendered.contains("dht server"), "{rendered}");
+        assert!(rendered.contains("announce <em>none</em>"), "{rendered}");
+    }
 
     #[test]
     fn operator_default_source_is_hardcoded_ipns_path() {

@@ -137,16 +137,47 @@ pub struct Network {
     bootstrap_peers: Vec<PeerId>,
     local_peers: Arc<Mutex<Vec<PeerId>>>,
     good_peers: Arc<Mutex<Vec<PeerId>>>,
+    local_peer_id: PeerId,
+    /// Addresses the swarm reported as listening, shared with the swarm task.
+    listen_addrs: Arc<Mutex<Vec<Multiaddr>>>,
+    announce_addrs: Vec<Multiaddr>,
+    dht_server: bool,
+}
+
+/// The IPFS peer's identity and dialable addresses, for the status endpoint.
+///
+/// `peer_id` is the libp2p `PeerId` in base58btc form — what an
+/// `ipfs_bootstrap_peers` multiaddr needs after `/p2p/`. The `did:ma` name is
+/// the same key in base36 IPNS form and is not accepted there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerInfo {
+    pub peer_id: String,
+    pub listen_addrs: Vec<String>,
+    pub announce_addrs: Vec<String>,
+    pub dht_mode: &'static str,
 }
 
 impl Network {
     /// Start the libp2p swarm on the current Tokio runtime.
     pub fn spawn(config: &NetworkConfig, store: Arc<BlockStore>) -> Result<Self> {
-        let (swarm, control, incoming, bootstrap_peers) = build_swarm(config)?;
+        let SwarmParts {
+            swarm,
+            control,
+            incoming,
+            bootstrap_peers,
+            announce,
+        } = build_swarm(config)?;
         let local_peer_id = *swarm.local_peer_id();
         let wants = Arc::new(Wants::default());
         let local_peers = Arc::new(Mutex::new(Vec::new()));
         let good_peers = Arc::new(Mutex::new(Vec::new()));
+        let listen_addrs = Arc::new(Mutex::new(Vec::new()));
+        let state = SwarmState {
+            local_peers: Arc::clone(&local_peers),
+            listen_addrs: Arc::clone(&listen_addrs),
+            store: Some(Arc::clone(&store)),
+            ..SwarmState::default()
+        };
         let (commands, command_rx) = mpsc::unbounded_channel();
         tokio::spawn(run_swarm(
             swarm,
@@ -155,7 +186,7 @@ impl Network {
             control.clone(),
             store,
             Arc::clone(&wants),
-            Arc::clone(&local_peers),
+            state,
         ));
 
         info!(
@@ -175,7 +206,32 @@ impl Network {
             bootstrap_peers,
             local_peers,
             good_peers,
+            local_peer_id,
+            listen_addrs,
+            announce_addrs: announce.iter().map(dialable_address).collect(),
+            dht_server: config.dht_server,
         })
+    }
+
+    /// This peer's libp2p identity and the addresses it can be dialled on.
+    pub fn peer_info(&self) -> PeerInfo {
+        let listen_addrs = self
+            .listen_addrs
+            .lock()
+            .expect("listen-addrs lock poisoned")
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        PeerInfo {
+            peer_id: self.local_peer_id.to_base58(),
+            listen_addrs,
+            announce_addrs: self
+                .announce_addrs
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
+            dht_mode: if self.dht_server { "server" } else { "client" },
+        }
     }
 
     /// Fetch a block from IPFS peers. Blocks the calling thread, so it is only
@@ -437,12 +493,18 @@ fn remember_peer(good_peers: &Mutex<Vec<PeerId>>, peer: PeerId) {
     peers.truncate(GOOD_PEERS);
 }
 
+/// The assembled swarm, its stream control, and the parsed addresses and peers
+/// that configured it.
+struct SwarmParts {
+    swarm: Swarm<Behaviour>,
+    control: Control,
+    incoming: IncomingStreams,
+    bootstrap_peers: Vec<PeerId>,
+    announce: Vec<Multiaddr>,
+}
+
 /// Build the swarm, register Bitswap, and connect to the bootstrap peers.
-/// Returns the swarm, its stream control, incoming Bitswap streams and the
-/// bootstrap peer IDs.
-fn build_swarm(
-    config: &NetworkConfig,
-) -> Result<(Swarm<Behaviour>, Control, IncomingStreams, Vec<PeerId>)> {
+fn build_swarm(config: &NetworkConfig) -> Result<SwarmParts> {
     let keypair = Keypair::ed25519_from_bytes(config.secret)
         .map_err(|_| anyhow!("invalid Ed25519 IPNS secret for the IPFS peer identity"))?;
     let bootstrap = parse_multiaddrs(&config.bootstrap, "ipfs_bootstrap_peers")?;
@@ -502,8 +564,8 @@ fn build_swarm(
 
     // Announced before any provider record is published, so a node behind NAT
     // announces the dialable address instead of a private one.
-    for address in announce {
-        swarm.add_external_address(dialable_address(&address));
+    for address in &announce {
+        swarm.add_external_address(dialable_address(address));
     }
 
     let mut control = swarm.behaviour().streams.new_control();
@@ -546,7 +608,13 @@ fn build_swarm(
         })?;
     }
 
-    Ok((swarm, control, incoming, bootstrap_peers))
+    Ok(SwarmParts {
+        swarm,
+        control,
+        incoming,
+        bootstrap_peers,
+        announce,
+    })
 }
 
 /// The DHT key for an IPNS name: `/ipns/` + the binary peer ID.
@@ -653,6 +721,7 @@ struct SwarmState {
     pending_provides: HashMap<Vec<u8>, PendingProvide>,
     deferred: Vec<Command>,
     local_peers: Arc<Mutex<Vec<PeerId>>>,
+    listen_addrs: Arc<Mutex<Vec<Multiaddr>>>,
     dht_ready: bool,
     /// The local store, read to re-announce pinned roots once the node has a
     /// listen address to put in its provider records.
@@ -843,9 +912,21 @@ impl SwarmState {
         }
     }
 
+    /// Record a listen address for the status endpoint, without duplicates.
+    fn remember_listen_addr(&mut self, address: &Multiaddr) {
+        let mut listen = self
+            .listen_addrs
+            .lock()
+            .expect("listen-addrs lock poisoned");
+        if !listen.contains(address) {
+            listen.push(address.clone());
+        }
+    }
+
     fn on_event(&mut self, event: SwarmEvent<BehaviourEvent>, swarm: &mut Swarm<Behaviour>) {
         match event {
             SwarmEvent::NewListenAddr { address, .. } => {
+                self.remember_listen_addr(&address);
                 // Announce our listen addresses as provider addresses so other
                 // IPFS peers can dial us back over the DHT.
                 swarm.add_external_address(address);
@@ -1096,13 +1177,8 @@ async fn run_swarm(
     control: Control,
     store: Arc<BlockStore>,
     wants: Arc<Wants>,
-    local_peers: Arc<Mutex<Vec<PeerId>>>,
+    mut state: SwarmState,
 ) {
-    let mut state = SwarmState {
-        local_peers,
-        store: Some(Arc::clone(&store)),
-        ..SwarmState::default()
-    };
     let serve_slots = Arc::new(Semaphore::new(MAX_INBOUND_SERVES));
     let ready_deadline = tokio::time::sleep(DHT_READY_WAIT);
     tokio::pin!(ready_deadline);
@@ -1663,7 +1739,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn announce_addrs_become_external_addresses() {
         let config = test_config(vec!["/ip4/203.0.113.7/tcp/4011".to_string()]);
-        let (swarm, _control, _incoming, _peers) = build_swarm(&config).expect("swarm");
+        let SwarmParts { swarm, .. } = build_swarm(&config).expect("swarm");
 
         let announced: Vec<String> = swarm
             .external_addresses()
@@ -1675,5 +1751,23 @@ mod tests {
                 .any(|address| address == "/ip4/203.0.113.7/tcp/4011"),
             "{announced:?}"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn peer_info_reports_a_base58_peer_id_and_the_dialable_addrs() {
+        let config = test_config(vec!["/ip4/203.0.113.7/tcp/4011".to_string()]);
+        let SwarmParts { swarm, .. } = build_swarm(&config).expect("swarm");
+        let expected = swarm.local_peer_id().to_base58();
+
+        let root = crate::embedded::temp_root("peer-info");
+        let store =
+            Arc::new(BlockStore::open(&root, crate::embedded::Limits::default()).expect("store"));
+        let network = Network::spawn(&config, store).expect("network");
+        let info = network.peer_info();
+
+        assert_eq!(info.peer_id, expected);
+        assert_eq!(info.dht_mode, "client");
+        assert_eq!(info.announce_addrs, vec!["/ip4/203.0.113.7/tcp/4011"]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

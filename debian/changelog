@@ -1,3 +1,12 @@
+ma-runtime (0.8.5) unstable; urgency=medium
+
+  * Report the embedded IPFS peer in status.json (and on the status page) as an
+    ipfs object: the libp2p PeerId in base58btc form, the listen and announce
+    multiaddrs and the DHT mode, so a seed runtime's ipfs_bootstrap_peers entry
+    can be read from its own status instead of its startup log
+
+ -- Lars Bahner <bahner@debian.org>  Sat, 02 Jan 2027 15:00:47 +0100
+
 ma-runtime (0.8.4) unstable; urgency=medium
 
   * Add ipfs_announce_addrs: external multiaddrs announced to IPFS peers in

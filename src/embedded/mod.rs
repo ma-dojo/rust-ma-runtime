@@ -36,7 +36,7 @@ const IPNS_SEQUENCE_LOOKUP_TIMEOUT: Duration = Duration::from_secs(6);
 /// How long a gateway fallback fetch for one block may take.
 const GATEWAY_TIMEOUT: Duration = Duration::from_secs(20);
 use network::Network;
-pub use network::NetworkConfig;
+pub use network::{NetworkConfig, PeerInfo};
 use store::{BlockStore, CODEC_DAG_CBOR};
 
 /// The CID a value path such as `/ipfs/<cid>` points at.
@@ -143,6 +143,12 @@ impl EmbeddedNode {
     /// Directory holding blocks, pins and IPNS records.
     pub fn root(&self) -> &Path {
         self.store.root()
+    }
+
+    /// The running IPFS peer's identity and dialable addresses, or `None` when
+    /// the network layer is not enabled.
+    pub fn peer_info(&self) -> Option<PeerInfo> {
+        self.network.get().map(Network::peer_info)
     }
 
     /// The limits this node enforces.
