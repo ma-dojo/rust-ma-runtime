@@ -22,7 +22,7 @@ use serde::Serialize;
 use tracing::debug;
 
 pub use limits::Limits;
-use store::{BlockStore, CODEC_DAG_CBOR};
+use store::{child_cids, BlockStore, CODEC_DAG_CBOR};
 
 /// An embedded, in-process content node rooted at a directory.
 pub struct EmbeddedNode {
@@ -118,12 +118,40 @@ impl EmbeddedNode {
         Ok(Some(self.store.get_block(&parsed)?))
     }
 
+    /// Verify that `bytes` hash to `cid` and store them as a block.
+    pub fn put_verified_block(&self, cid: &str, bytes: &[u8]) -> Result<()> {
+        let parsed = Cid::try_from(cid).with_context(|| format!("invalid CID {cid:?}"))?;
+        self.store.put_verified_block(&parsed, bytes)
+    }
+
+    /// Child CIDs linked from the block `cid` (DAG-CBOR links and `UnixFS`
+    /// links). Returns `Ok(None)` when the block is not in the local store.
+    pub fn children(&self, cid: &str) -> Result<Option<Vec<String>>> {
+        let parsed = Cid::try_from(cid).with_context(|| format!("invalid CID {cid:?}"))?;
+        if !self.store.has_block(&parsed) {
+            return Ok(None);
+        }
+        let bytes = self.store.get_block(&parsed)?;
+        Ok(Some(
+            child_cids(parsed.codec(), &bytes)
+                .into_iter()
+                .map(|child| child.to_string())
+                .collect(),
+        ))
+    }
+
     pub fn pin_add(&self, cid: &str) -> Result<()> {
         self.store.pin_add(cid)
     }
 
     pub fn pin_update(&self, old: &str, new: &str) -> Result<()> {
         self.store.pin_update(old, new)
+    }
+
+    /// Pin `cid` under `name`, replacing the previous CID pinned under that
+    /// name (used for mutable documents like DID documents).
+    pub fn pin_named(&self, name: &str, cid: &str) -> Result<()> {
+        self.store.pin_named(name, cid)
     }
 
     /// Resolve an `/ipfs/<cid>`, `/ipns/<name>` or bare-CID path to a CID.
@@ -357,6 +385,47 @@ mod tests {
     #[test]
     fn dht_server_is_opt_in() {
         assert!(!Limits::default().dht_server);
+    }
+
+    #[test]
+    fn named_pin_replaces_previous_cid_and_survives_gc() {
+        let root = temp_root("named-pin");
+        let node = open_node(&root);
+        let first = node.dag_put(&serde_json::json!({"doc": 1})).unwrap();
+        node.pin_named("did:test", &first).unwrap();
+        assert_eq!(node.store.gc().unwrap(), 0);
+        let second = node.dag_put(&serde_json::json!({"doc": 2})).unwrap();
+        node.pin_named("did:test", &second).unwrap();
+        // The superseded revision is now unreferenced and gc evicts it.
+        assert_eq!(node.store.gc().unwrap(), 1);
+        assert!(node.dag_get::<serde_json::Value>(&second).is_ok());
+        assert!(node.dag_get::<serde_json::Value>(&first).is_err());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn verified_block_put_rejects_a_hash_mismatch() {
+        let root = temp_root("verify");
+        let node = open_node(&root);
+        let cid = node.dag_put(&serde_json::json!({"v": 1})).unwrap();
+        let err = node
+            .put_verified_block(&cid, b"different bytes")
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("failed hash verification"),
+            "{err}"
+        );
+
+        let bytes = node.block_bytes(&cid).unwrap().unwrap();
+        let other_root = temp_root("verify-copy");
+        let other = open_node(&other_root);
+        other.put_verified_block(&cid, &bytes).unwrap();
+        assert_eq!(
+            other.dag_get::<serde_json::Value>(&cid).unwrap(),
+            serde_json::json!({"v": 1})
+        );
+        let _ = fs::remove_dir_all(root);
+        let _ = fs::remove_dir_all(other_root);
     }
 
     #[test]

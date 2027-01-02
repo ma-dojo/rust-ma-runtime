@@ -78,6 +78,14 @@ struct AddResponse {
     hash: String,
 }
 
+#[derive(Deserialize)]
+struct NameResolveResponse {
+    #[serde(default, rename = "Path")]
+    path_upper: String,
+    #[serde(default)]
+    path_lower: String,
+}
+
 // ── Public API ────────────────────────────────────────────────────────────────
 
 /// Store a serialisable value as a `dag-cbor` IPLD node via Kubo.
@@ -462,6 +470,48 @@ async fn ipfs_add_bytes_with_pin(kubo_url: &str, data: Vec<u8>, pin: bool) -> Re
 /// therefore kept alive by the root recursive pin lifecycle.
 pub async fn ipfs_add_bytes_unpinned(kubo_url: &str, data: Vec<u8>) -> Result<String> {
     ipfs_add_bytes_with_pin(kubo_url, data, false).await
+}
+
+/// Fetch a raw block by CID (`block/get`, offline: local blockstore only).
+/// Returns `Ok(None)` when Kubo does not have the block locally.
+pub async fn block_get(kubo_url: &str, cid: &str) -> Result<Option<Vec<u8>>> {
+    let _permit = acquire_request_permit("block/get").await?;
+    let base = kubo_url.trim_end_matches('/');
+    let url = format!("{base}/api/v0/block/get");
+    let response = client()
+        .post(url)
+        .query(&[("arg", cid), ("offline", "true")])
+        .send()
+        .await?;
+    if !response.status().is_success() {
+        return Ok(None);
+    }
+    Ok(Some(response.bytes().await?.to_vec()))
+}
+
+/// Resolve an `/ipns/<name>` path (`name/resolve`, recursive). Returns the
+/// resolved path (typically `/ipfs/<cid>`) or `None` when the name is unknown.
+pub async fn name_resolve(kubo_url: &str, ipns_path: &str) -> Result<Option<String>> {
+    let _permit = acquire_request_permit("name/resolve").await?;
+    let base = kubo_url.trim_end_matches('/');
+    let url = format!("{base}/api/v0/name/resolve");
+    let body = client()
+        .post(url)
+        .query(&[("arg", ipns_path), ("recursive", "true")])
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
+    let parsed: NameResolveResponse = serde_json::from_str(&body)
+        .map_err(|e| anyhow!("failed parsing name/resolve response: {e} body={body}"))?;
+    let path = if parsed.path_upper.is_empty() {
+        parsed.path_lower
+    } else {
+        parsed.path_upper
+    };
+    let path = path.trim().to_string();
+    Ok((!path.is_empty()).then_some(path))
 }
 
 /// Fetch raw bytes from IPFS through Kubo's `/cat` endpoint.

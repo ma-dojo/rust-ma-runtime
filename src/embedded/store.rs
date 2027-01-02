@@ -6,7 +6,7 @@
 //! writes). Pins are the recursive roots kept alive by `gc()`, stored one CID
 //! per line in `pins`.
 
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -30,6 +30,7 @@ pub struct BlockStore {
     root: PathBuf,
     limits: Limits,
     pins: Mutex<BTreeSet<String>>,
+    named_pins: Mutex<BTreeMap<String, String>>,
     used_bytes: Mutex<u64>,
 }
 
@@ -42,11 +43,13 @@ impl BlockStore {
         fs::create_dir_all(root.join("ipns"))
             .with_context(|| format!("creating IPNS directory {}", root.join("ipns").display()))?;
         let pins = read_pin_file(&root)?;
+        let named_pins = read_named_pin_file(&root)?;
         let used_bytes = block_dir_bytes(&root)?;
         Ok(Self {
             root,
             limits,
             pins: Mutex::new(pins),
+            named_pins: Mutex::new(named_pins),
             used_bytes: Mutex::new(used_bytes),
         })
     }
@@ -194,6 +197,29 @@ impl BlockStore {
         self.block_path(cid.hash()).exists()
     }
 
+    /// Store `bytes` for a known `cid` after verifying that they hash to it.
+    pub fn put_verified_block(&self, cid: &Cid, bytes: &[u8]) -> Result<()> {
+        let digest = Sha256::digest(bytes);
+        let actual_hash = Multihash::<64>::wrap(MULTIHASH_SHA2_256, &digest)
+            .map_err(|e| anyhow!("failed to build multihash: {e}"))?;
+        if cid.hash().code() != MULTIHASH_SHA2_256 || cid.hash() != &actual_hash {
+            let actual = Cid::new_v1(cid.codec(), actual_hash);
+            bail!("block {cid} failed hash verification: content hashes to {actual}");
+        }
+        if bytes.len() as u64 > self.limits.max_store_block_bytes {
+            bail!(
+                "block of {} bytes exceeds the {}-byte store block limit",
+                bytes.len(),
+                self.limits.max_store_block_bytes
+            );
+        }
+        if !self.block_path(cid.hash()).exists() {
+            self.ensure_capacity(bytes.len() as u64)?;
+            self.write_block_file(cid.hash(), bytes)?;
+        }
+        Ok(())
+    }
+
     pub fn get_block(&self, cid: &Cid) -> Result<Vec<u8>> {
         let path = self.block_path(cid.hash());
         match fs::read(&path) {
@@ -268,6 +294,28 @@ impl BlockStore {
             .collect()
     }
 
+    /// Pin `cid` under `name`, replacing any previous CID pinned under the
+    /// same name. Used for mutable documents such as DID documents, where
+    /// each revision is a new CID and the previous one should stop being kept
+    /// alive.
+    pub fn pin_named(&self, name: &str, cid: &str) -> Result<()> {
+        let parsed = Cid::try_from(cid).with_context(|| format!("invalid CID {cid:?}"))?;
+        if !self.has_block(&parsed) {
+            bail!("cannot pin {cid} as {name:?}: block is not in the local block store");
+        }
+        let (changed, snapshot) = {
+            let mut named = self.named_pins.lock().expect("named-pin lock poisoned");
+            let changed = named.get(name).map(String::as_str) != Some(cid);
+            named.insert(name.to_string(), cid.to_string());
+            (changed, named.clone())
+        };
+        if changed {
+            write_named_pin_file(&self.root, &snapshot)?;
+            debug!(name, cid, "embedded named pin set");
+        }
+        Ok(())
+    }
+
     /// Remove every block not reachable from a pinned root. Returns the number
     /// of blocks deleted.
     pub fn gc(&self) -> Result<usize> {
@@ -310,7 +358,15 @@ impl BlockStore {
     fn reachable_from_pins(&self) -> HashSet<Multihash<64>> {
         let mut reachable: HashSet<Multihash<64>> = HashSet::new();
         let mut queue: VecDeque<Cid> = VecDeque::new();
-        for root in self.pins() {
+        let named: Vec<String> = self
+            .named_pins
+            .lock()
+            .expect("named-pin lock poisoned")
+            .values()
+            .cloned()
+            .collect();
+        let roots = self.pins().into_iter().chain(named);
+        for root in roots {
             if let Ok(cid) = Cid::try_from(root.as_str()) {
                 queue.push_back(cid);
             }
@@ -367,7 +423,7 @@ impl BlockStore {
     }
 }
 
-fn child_cids(codec: u64, bytes: &[u8]) -> Vec<Cid> {
+pub(super) fn child_cids(codec: u64, bytes: &[u8]) -> Vec<Cid> {
     match codec {
         CODEC_DAG_CBOR => {
             serde_ipld_dagcbor::from_slice::<ipld_core::serde::ExtractLinks<64>>(bytes)
@@ -433,6 +489,40 @@ fn write_pin_file(root: &Path, pins: &BTreeSet<String>) -> Result<()> {
     let tmp = path.with_extension("tmp");
     fs::write(&tmp, text).with_context(|| format!("writing pin file {}", tmp.display()))?;
     fs::rename(&tmp, &path).with_context(|| format!("committing pin file {}", path.display()))?;
+    Ok(())
+}
+
+fn read_named_pin_file(root: &Path) -> Result<BTreeMap<String, String>> {
+    let path = root.join("named_pins");
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(err) => {
+            return Err(err).with_context(|| format!("reading named pin file {}", path.display()))
+        }
+    };
+    let mut named = BTreeMap::new();
+    for line in text.lines() {
+        if let Some((name, cid)) = line.split_once('\t') {
+            named.insert(name.to_string(), cid.to_string());
+        }
+    }
+    Ok(named)
+}
+
+fn write_named_pin_file(root: &Path, named: &BTreeMap<String, String>) -> Result<()> {
+    let path = root.join("named_pins");
+    let mut text = String::new();
+    for (name, cid) in named {
+        text.push_str(name);
+        text.push('\t');
+        text.push_str(cid);
+        text.push('\n');
+    }
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, text).with_context(|| format!("writing named pin file {}", tmp.display()))?;
+    fs::rename(&tmp, &path)
+        .with_context(|| format!("committing named pin file {}", path.display()))?;
     Ok(())
 }
 

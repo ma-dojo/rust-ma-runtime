@@ -293,8 +293,12 @@ fn publish_document_embedded(
     let cid = node
         .dag_put_cbor(doc_cbor)
         .context("embedded DID document store failed")?;
-    if let Err(error) = node.pin_add(&cid) {
-        warn!(cid = %cid, error = %error, "embedded DID document pin failed");
+    let name = format!(
+        "did:{}",
+        ma_core::ipns_from_secret(key).context("failed to derive the DID's IPNS name")?
+    );
+    if let Err(error) = node.pin_named(&name, &cid) {
+        warn!(cid = %cid, error = %error, %name, "embedded DID document pin failed");
     }
     node.ipns_publish(&key, &cid, ipns_publish.lifetime_hours, None)
         .context("embedded DID name publish failed")?;
@@ -370,9 +374,9 @@ pub async fn resolve_runtime_root_cid_by_ipns_id(
     kubo_url: &str,
     ipns_id: &str,
 ) -> Result<Option<String>> {
-    if let Some(node) = crate::content::embedded() {
-        let Some(value) = node
-            .resolve_ipns(ipns_id)
+    if crate::content::is_embedded() {
+        let Some(value) = crate::content::resolve_ipns_value(kubo_url, ipns_id)
+            .await
             .context("resolving runtime root CID from embedded IPNS")?
         else {
             return Ok(None);
@@ -445,14 +449,6 @@ struct NamePublishResponse {
     value_upper: String,
     #[serde(default, rename = "value")]
     value_lower: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct NameResolveResponse {
-    #[serde(default, rename = "Path")]
-    path_upper: String,
-    #[serde(default, rename = "path")]
-    path_lower: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -587,39 +583,13 @@ fn build_ipns_publish_client(timeout_secs: u64) -> reqwest::Client {
 }
 
 async fn resolve_ipns_path(kubo_url: &str, key_id: &str) -> Result<Option<String>> {
-    let base = kubo_url.trim_end_matches('/');
-    let url = format!("{base}/api/v0/name/resolve");
-    let arg = format!("/ipns/{key_id}");
-
-    let body = crate::content::client()
-        .post(url)
-        .query(&[("arg", arg.as_str()), ("recursive", "true")])
-        .send()
-        .await?
-        .error_for_status()?
-        .text()
-        .await?;
-
-    let parsed: NameResolveResponse = serde_json::from_str(&body)
-        .map_err(|e| anyhow!("failed parsing name/resolve response: {e} body={body}"))?;
-    let path = if parsed.path_upper.is_empty() {
-        parsed.path_lower
-    } else {
-        parsed.path_upper
-    };
-    if path.is_empty() {
+    let Some(path) = crate::kubo::name_resolve(kubo_url, &format!("/ipns/{key_id}")).await? else {
         return Ok(None);
-    }
-
+    };
     let cid = path
-        .trim()
         .strip_prefix("/ipfs/")
-        .map_or_else(|| path.trim().to_string(), ToString::to_string);
-    if cid.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(cid))
-    }
+        .map_or_else(|| path.clone(), ToString::to_string);
+    Ok((!cid.is_empty()).then_some(cid))
 }
 
 async fn ensure_kubo_ipns_key(
@@ -1041,10 +1011,8 @@ async fn store_and_publish_did_document(
             .context("embedded DID document store failed")?;
         node.ipns_publish(&key_bytes, &cid, ctx.ipns_publish.lifetime_hours, None)
             .context("embedded DID name publish failed")?;
-        let pin_result = match old_cid {
-            Some(old) if old != cid => node.pin_update(old, &cid),
-            _ => node.pin_add(&cid),
-        };
+        let name = format!("did:{}", document_did.ipns);
+        let pin_result = node.pin_named(&name, &cid);
         return Ok((cid, pin_result));
     }
     let key_name = ma_core::ipfs::ipns_key_name_for_document(document);
