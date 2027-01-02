@@ -213,8 +213,14 @@ your browser ──iroh QUIC──► /ma/inbox ──► actor dispatch
 ### Prerequisites
 
 - Rust (latest stable)
-- [IPFS Desktop](https://docs.ipfs.tech/install/ipfs-desktop/) running locally
-  (it includes Kubo on `http://127.0.0.1:5001`)
+- Optional: [IPFS Desktop](https://docs.ipfs.tech/install/ipfs-desktop/) running
+  locally (it includes Kubo on `http://127.0.0.1:5001`) — only needed for the
+  `kubo` content backend
+
+> **Kubo is deprecated.** The `kubo` content backend is deprecated and will be
+> removed in a later release of `ma`. The default `ipfs_backend: embedded` runs
+> an in-process IPFS/IPNS node and needs no separate daemon, so use that
+> instead. Background: [The end of IPFS at Shipyard](http://ipshipyard.com/blog/2026-the-end-of-ipfs-at-shipyard/).
 
 ### Build
 
@@ -291,9 +297,12 @@ service: pinata
 # pin_overwrite: true
 ```
 
-That flow targets the `kubo` content backend (the Compose default). With
-`ipfs_backend: embedded` there is no Kubo to hold the service registration, so
-the runtime talks to the IPFS Pinning Service API directly (`src/pinning.rs`).
+That flow targets the `kubo` content backend (the Compose default), which is
+**deprecated** and will be removed in a later release
+([background](http://ipshipyard.com/blog/2026-the-end-of-ipfs-at-shipyard/)).
+With `ipfs_backend: embedded` there is no Kubo to hold the service
+registration, so the runtime talks to the IPFS Pinning Service API directly
+(`src/pinning.rs`).
 Put the full pinning settings in the same read-only pin config file
 (`$XDG_CONFIG_HOME/ma/pin.yaml`, overridable per instance with
 `pin_remote_file:` in `ma.yaml`; see [pin.example.yaml](pin.example.yaml)):
@@ -311,7 +320,7 @@ Keep that file mode `0600`. `pin_remote_file` is the only pin key in `ma.yaml`.
 When `pin_remote_name` is omitted, the managed pin names derive from the
 runtime slug, so several instances can share one file. The embedded node
 serves only locally pinned content over Bitswap, so the pinning service must
-be able to dial it: set `embedded_swarm_port` to a reachable port (not `0`),
+be able to dial it: set `ipfs_swarm_port` to a reachable port (not `0`),
 otherwise the service can accept the pin but never fetch the blocks. See
 [Remote pinning](REFERENCE.md#remote-pinning) for the full key table, which
 CIDs are pinned and the reconcile policy.

@@ -60,13 +60,16 @@ pub fn install_backend_from_config(config: &Config) -> Result<()> {
         .and_then(serde_yaml::Value::as_str)
         .unwrap_or("embedded");
     if backend.eq_ignore_ascii_case("kubo") {
-        tracing::debug!("content backend: kubo ({})", config.kubo_rpc_url);
+        tracing::warn!(
+            kubo_rpc_url = %config.kubo_rpc_url,
+            "content backend: kubo — deprecated and will be removed in a later release; use ipfs_backend: embedded (see http://ipshipyard.com/blog/2026-the-end-of-ipfs-at-shipyard/)"
+        );
         return Ok(());
     }
     if !backend.eq_ignore_ascii_case("embedded") {
         bail!("unknown ipfs_backend {backend:?}: expected 'embedded' or 'kubo'");
     }
-    let dir = embedded_data_dir(config)?;
+    let dir = ipfs_data_dir(config)?;
     let limits = limits_from_config(config);
     let node = Arc::new(
         EmbeddedNode::open(&dir, limits)
@@ -83,7 +86,7 @@ pub fn install_backend_from_config(config: &Config) -> Result<()> {
 }
 
 /// Public IPFS bootstrap peers (`_dnsaddr.bootstrap.libp2p.io`), used when
-/// `embedded_bootstrap_peers` is not set.
+/// `ipfs_bootstrap_peers` is not set.
 const DEFAULT_BOOTSTRAP_PEERS: &[&str] = &[
     "/dnsaddr/bootstrap.libp2p.io/p2p/QmNnooDu7bfjPFoTZYxMNLWUQJyrVwtbZg5gBMjTezGAJN",
     "/dnsaddr/bootstrap.libp2p.io/p2p/QmQCU2EcMqAqQPR2i9bChDtGNJchTbq5TbXJJ16u19uLTa",
@@ -94,16 +97,15 @@ const DEFAULT_BOOTSTRAP_PEERS: &[&str] = &[
 /// Start the embedded node's libp2p network layer with the runtime's own IPNS
 /// key, so its libp2p peer ID equals its `did:ma` name.
 ///
-/// `embedded_bootstrap_peers` adds peers (e.g. a local Kubo or another runtime)
+/// `ipfs_bootstrap_peers` adds peers (e.g. a local Kubo or another runtime)
 /// on top of the public bootstrap list; see [`NetworkConfig`] for the other
 /// network keys.
 pub fn start_embedded_network(config: &Config, secret: &[u8; 32]) -> Result<()> {
     let Some(node) = embedded() else {
         return Ok(());
     };
-    let port = get_u64_setting(config, "embedded_swarm_port", 0);
-    let listen_port =
-        u16::try_from(port).context("embedded_swarm_port must be between 0 and 65535")?;
+    let port = get_u64_setting(config, "ipfs_swarm_port", 0);
+    let listen_port = u16::try_from(port).context("ipfs_swarm_port must be between 0 and 65535")?;
     node.enable_network(&NetworkConfig {
         secret: *secret,
         bootstrap: bootstrap_peers(config)?,
@@ -112,22 +114,22 @@ pub fn start_embedded_network(config: &Config, secret: &[u8; 32]) -> Result<()> 
     })
 }
 
-/// The public bootstrap peers plus any `embedded_bootstrap_peers` from config.
+/// The public bootstrap peers plus any `ipfs_bootstrap_peers` from config.
 fn bootstrap_peers(config: &Config) -> Result<Vec<String>> {
     let mut peers: Vec<String> = DEFAULT_BOOTSTRAP_PEERS
         .iter()
         .map(|address| (*address).to_string())
         .collect();
-    let Some(extra) = config.extra.get("embedded_bootstrap_peers") else {
+    let Some(extra) = config.extra.get("ipfs_bootstrap_peers") else {
         return Ok(peers);
     };
     let Some(sequence) = extra.as_sequence() else {
-        bail!("embedded_bootstrap_peers must be a YAML list of multiaddrs");
+        bail!("ipfs_bootstrap_peers must be a YAML list of multiaddrs");
     };
     for entry in sequence {
         let address = entry
             .as_str()
-            .ok_or_else(|| anyhow!("embedded_bootstrap_peers entries must be multiaddr strings"))?;
+            .ok_or_else(|| anyhow!("ipfs_bootstrap_peers entries must be multiaddr strings"))?;
         if !peers.iter().any(|known| known == address) {
             peers.push(address.to_string());
         }
@@ -139,10 +141,10 @@ fn bootstrap_peers(config: &Config) -> Result<Vec<String>> {
 fn limits_from_config(config: &Config) -> Limits {
     let mut limits = Limits::default();
     limits.max_store_bytes =
-        get_u64_setting(config, "embedded_max_store_bytes", limits.max_store_bytes);
+        get_u64_setting(config, "ipfs_max_store_bytes", limits.max_store_bytes);
     let mode = config
         .extra
-        .get("embedded_dht_mode")
+        .get("ipfs_dht_mode")
         .and_then(serde_yaml::Value::as_str)
         .unwrap_or("client");
     limits.dht_server = mode.eq_ignore_ascii_case("server");
@@ -151,15 +153,15 @@ fn limits_from_config(config: &Config) -> Limits {
 
 /// Directory for the embedded node's blocks, pins and IPNS records.
 ///
-/// Explicit `embedded_data_dir` wins; otherwise `$XDG_DATA_HOME/ma/ipfs`, then
+/// Explicit `ipfs_data_dir` wins; otherwise `$XDG_DATA_HOME/ma/ipfs`, then
 /// `$HOME/.local/share/ma/ipfs`. The log directory is never consulted: where a
 /// runtime writes its log must not move its content store. All runtimes on a
 /// machine share one content-addressed store, like a single Kubo repo; the
 /// package sets `XDG_DATA_HOME=/var/lib`, giving `/var/lib/ma/ipfs`.
-fn embedded_data_dir(config: &Config) -> Result<PathBuf> {
+fn ipfs_data_dir(config: &Config) -> Result<PathBuf> {
     if let Some(path) = config
         .extra
-        .get("embedded_data_dir")
+        .get("ipfs_data_dir")
         .and_then(serde_yaml::Value::as_str)
     {
         return Ok(PathBuf::from(path));
@@ -170,7 +172,7 @@ fn embedded_data_dir(config: &Config) -> Result<PathBuf> {
     if let Some(home) = std::env::var_os("HOME") {
         return Ok(PathBuf::from(home).join(".local/share/ma/ipfs"));
     }
-    bail!("cannot determine embedded data directory: set embedded_data_dir in config.yaml")
+    bail!("cannot determine embedded data directory: set ipfs_data_dir in config.yaml")
 }
 
 /// Waits for the content backend to become reachable.

@@ -196,12 +196,9 @@ pub type NativeFactories = HashMap<String, NativeFactory>;
 
 /// Return value from `on_message`.
 pub struct DispatchResult {
-    /// Raw CBOR bytes returned by the plugin export. No longer consumed by
-    /// production dispatch (entities reply via the `ma_reply` host function
-    /// instead, not via this return value) since the removal of the
-    /// `+#<fragment>`/`ma-set` actor-probe ACL group mechanism, its only
-    /// production consumer. Kept for test diagnostics and potential future
-    /// synchronous-reply use cases.
+    /// Raw CBOR bytes returned by the plugin export. Entities reply via the
+    /// `ma_reply` host function, not via this return value; it is kept for
+    /// test diagnostics and potential future synchronous-reply use cases.
     #[allow(dead_code)]
     pub output: Vec<u8>,
     /// State bytes queued by the plugin via `ma_set_state` host function.

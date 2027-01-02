@@ -78,7 +78,7 @@ async fn publish_current_root(
         publish_did_document(context, latest_root_cid, cid_changed, doc_cbor, ipns_key).await;
     let ipns_ok = publish_runtime_ipns(context, latest_root_cid, cid_changed).await;
     // Reconcile on every publication tick, not only when the head moved: this
-    // keeps the managed pin present and lets a failed legacy-name sweep retry.
+    // keeps the managed pin present and lets a failed stale-record sweep retry.
     pin_runtime_root(context, latest_root_cid).await;
 
     did_ok && ipns_ok

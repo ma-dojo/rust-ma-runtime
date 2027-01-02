@@ -17,13 +17,24 @@ The system has three moving parts:
 
 | Component | What it does |
 |-----------|-------------|
-| **IPFS Desktop** (Kubo) | Content-addressed storage; your DID document and all entity state live here |
+| **IPFS Desktop** (Kubo) | Content-addressed storage; your DID document and all entity state live here. Only needed with the deprecated `kubo` content backend — the default `ipfs_backend: embedded` needs no separate daemon |
 | **`ma`** | The runtime daemon; derives your DID, hosts plugins, handles messages |
 | **operator** | Browser-based actor terminal; how you talk to `ma` and to others |
 
+> **Kubo is deprecated.** The `kubo` content backend is deprecated and will be
+> removed in a later release of `ma`; the runtime logs a warning when it is
+> selected. Use the default `ipfs_backend: embedded` instead. Background:
+> [The end of IPFS at Shipyard](http://ipshipyard.com/blog/2026-the-end-of-ipfs-at-shipyard/).
+
 ---
 
-## Step 1 — Install IPFS Desktop
+## Step 1 — Install IPFS Desktop (deprecated `kubo` backend only)
+
+This step is only needed if you run the deprecated `kubo` content backend
+(`ipfs_backend: kubo` in `ma.yaml`, which will be removed in a later release —
+see [The end of IPFS at Shipyard](http://ipshipyard.com/blog/2026-the-end-of-ipfs-at-shipyard/)).
+With the default `ipfs_backend: embedded` the runtime hosts its own in-process
+IPFS node and you can skip to Step 2.
 
 IPFS Desktop bundles Kubo and a system-tray GUI. Download it from:
 

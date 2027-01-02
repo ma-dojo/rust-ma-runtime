@@ -20,8 +20,6 @@ pub const DAEMON_CONFIG_KEYS_PUB: &[&str] = &[
     "kubo_key_alias",
     "log_level",
     "log_level_stdout",
-    "did_resolver_positive_ttl_secs",
-    "did_resolver_negative_ttl_secs",
     "did_refresh_interval_secs",
     "log_file",
     "outbox_backoff_attempts",
@@ -162,12 +160,6 @@ pub fn daemon_config_key_value_pub(cfg: &ma_core::Config, key: &str) -> serde_ya
         "kubo_key_alias" => serde_yaml::Value::String(cfg.kubo_key_alias.clone()),
         "log_level" => serde_yaml::Value::String(cfg.log_level.clone()),
         "log_level_stdout" => serde_yaml::Value::String(cfg.log_level_stdout.clone()),
-        "did_resolver_positive_ttl_secs" => {
-            serde_yaml::Value::Number(cfg.did_resolver_positive_ttl_secs.into())
-        }
-        "did_resolver_negative_ttl_secs" => {
-            serde_yaml::Value::Number(cfg.did_resolver_negative_ttl_secs.into())
-        }
         "did_refresh_interval_secs" => serde_yaml::Value::Number(
             did_refresh_interval_secs(cfg.extra.get("did_refresh_interval_secs"))
                 .unwrap_or(crate::doccache::DEFAULT_DID_REFRESH_INTERVAL_SECS)
@@ -289,16 +281,6 @@ pub fn set_daemon_config_key_pub(cfg: &mut ma_core::Config, key: &str, val: &ser
         "log_level_stdout" => {
             if let Some(s) = val.as_str() {
                 cfg.log_level_stdout = s.to_string();
-            }
-        }
-        "did_resolver_positive_ttl_secs" => {
-            if let Some(n) = val.as_u64() {
-                cfg.did_resolver_positive_ttl_secs = n;
-            }
-        }
-        "did_resolver_negative_ttl_secs" => {
-            if let Some(n) = val.as_u64() {
-                cfg.did_resolver_negative_ttl_secs = n;
             }
         }
         "did_refresh_interval_secs" => {

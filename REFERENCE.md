@@ -168,9 +168,15 @@ canonical reference.
 ## Prerequisites
 
 - Rust (latest stable)
-- [IPFS Desktop](https://docs.ipfs.tech/install/ipfs-desktop/) running locally
-  (it includes Kubo on `http://127.0.0.1:5001`; set `kubo_rpc_url` in config if
-  you use another Kubo endpoint)
+- Optional: [IPFS Desktop](https://docs.ipfs.tech/install/ipfs-desktop/) running
+  locally (it includes Kubo on `http://127.0.0.1:5001`; set `kubo_rpc_url` in
+  config if you use another Kubo endpoint) — only needed for the `kubo` content
+  backend
+
+> **Kubo is deprecated.** `ipfs_backend: kubo` is deprecated and will be removed
+> in a later release; the runtime logs a warning at startup when it is selected.
+> The default `ipfs_backend: embedded` needs no separate daemon. Background:
+> [The end of IPFS at Shipyard](http://ipshipyard.com/blog/2026-the-end-of-ipfs-at-shipyard/).
 
 ---
 
@@ -905,8 +911,6 @@ These keys are safe/anonymous operational settings and are also mirrored into
 the runtime manifest `config` node.
 
 ```yaml
-did_resolver_positive_ttl_secs: 60
-did_resolver_negative_ttl_secs: 10
 did_refresh_interval_secs: 86400
 outbox_backoff_attempts: 30
 did_resolve_attempts: 5
@@ -986,8 +990,6 @@ in memory and are saved to `config.yaml`:
 | `log_level_stdout` | string | Log level for stdout |
 | `log_file` | string or null | Path to log file |
 | `ipv6_enable` | bool | Enable IPv6 on the iroh endpoint |
-| `did_resolver_positive_ttl_secs` | u64 | Legacy — no longer consulted; DID documents are cached in-process (see `did_refresh_interval_secs`) |
-| `did_resolver_negative_ttl_secs` | u64 | Legacy — no longer consulted; failed resolutions are not cached |
 | `did_refresh_interval_secs` | non-negative integer | Interval for checking runtime-cached DID documents against IPFS (default `86400`). A nonzero value runs an immediate sweep at startup; `0` disables background refresh. Runtime changes reschedule immediately, and re-enabling runs an immediate sweep. Resolver results replace cached documents only when `updatedAt` is newer. |
 | `outbox_backoff_attempts` | positive integer | Maximum Fibonacci backoff steps for an unreachable `(DID, protocol)` outbox (default `30`). Delays are Fibonacci seconds (`1, 1, 2, 3, ...`) and remain at the final step until the peer contacts this runtime or an outbox connection succeeds. |
 | `wasm_reload_shutdown_timeout_ms` | u64 | Short per-actor budget for reload-time `:shutdown` state flush before the replacement proceeds (default `250`) |
@@ -1061,8 +1063,12 @@ publication.
 
 | `ipfs_backend` | Service | Configuration |
 |----------------|---------|---------------|
-| `kubo` | A pinning service registered in Kubo | `service` names the Kubo-registered service; Kubo holds the API endpoint and key. |
+| `kubo` (deprecated) | A pinning service registered in Kubo | `service` names the Kubo-registered service; Kubo holds the API endpoint and key. |
 | `embedded` | The IPFS Pinning Service API (PSA, <https://ipfs.github.io/pinning-services-api-spec/>), called directly by the runtime | `api_url` and `api_secret`. |
+
+The `kubo` backend is deprecated and will be removed in a later release
+([background](http://ipshipyard.com/blog/2026-the-end-of-ipfs-at-shipyard/)).
+The runtime logs a warning at startup whenever it is selected.
 
 The shared implementation is `src/pinning.rs`; one reconcile policy runs over
 either transport. The PSA endpoints are `GET /pins` (paged with `before`),
@@ -1163,7 +1169,7 @@ are not directly remote-pinned.
 
 The embedded node serves only locally pinned content over Bitswap and
 announces pinned roots as DHT provider records, so the pinning service must
-be able to fetch the DAG from the runtime: set `embedded_swarm_port` to a real
+be able to fetch the DAG from the runtime: set `ipfs_swarm_port` to a real
 listening port (not `0`).
 
 ---

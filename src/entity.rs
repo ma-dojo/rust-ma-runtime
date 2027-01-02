@@ -339,8 +339,7 @@ pub struct KindNode {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cid: Option<IpldLink>,
     /// How the runtime executes Wasm bytes for this kind. Serialised as
-    /// `type` (was `evaluator` in an earlier draft of this spec — same
-    /// field, renamed).
+    /// `type`.
     #[serde(rename = "type", default)]
     pub kind_type: Evaluator,
     /// Optional kind-level behaviour source. Only meaningful when `cid`

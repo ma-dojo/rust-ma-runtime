@@ -6,10 +6,10 @@
 //! cycle (mutate → `dag_put` → local pin replacement) is serialised without a
 //! `dag_get` on every call after the first.
 //!
-//! This eliminates the last-writer-wins race that occurred when concurrent CRUD
-//! sets and `ma_create_entity` calls each read the same old root CID and raced
-//! to publish — previously dropping all but the last entity from the manifest
-//! on a crash-restart.
+//! This prevents the last-writer-wins race that concurrent CRUD sets and
+//! `ma_create_entity` calls would otherwise hit by each reading the same root
+//! CID and racing to publish, dropping all but the last mutation from the
+//! manifest.
 //!
 //! Startup (`bootstrap::load_entities`) and shutdown (`save_all_entity_states`)
 //! run outside the concurrent window and do not use the writer; they mutate the

@@ -1,6 +1,9 @@
 name: ma
 
 services:
+  # The kubo content backend is deprecated and will be removed in a later release
+  # (http://ipshipyard.com/blog/2026-the-end-of-ipfs-at-shipyard/). Prefer
+  # ipfs_backend: embedded, which needs no separate Kubo service.
   kubo:
     image: ipfs/kubo:v0.43.0
     environment:

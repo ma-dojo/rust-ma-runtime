@@ -212,23 +212,7 @@ fn insert_static_manifest_defaults(out: &mut ManifestConfigMap) {
     );
 }
 
-fn insert_did_resolver_manifest_settings(out: &mut ManifestConfigMap, config: &Config) {
-    out.insert(
-        "did_resolver_positive_ttl_secs".to_string(),
-        serde_yaml::Value::from(get_u64_setting(
-            config,
-            "did_resolver_positive_ttl_secs",
-            60,
-        )),
-    );
-    out.insert(
-        "did_resolver_negative_ttl_secs".to_string(),
-        serde_yaml::Value::from(get_u64_setting(
-            config,
-            "did_resolver_negative_ttl_secs",
-            10,
-        )),
-    );
+fn insert_did_resolve_manifest_settings(out: &mut ManifestConfigMap, config: &Config) {
     out.insert(
         "did_resolve_attempts".to_string(),
         serde_yaml::Value::from(get_u64_setting(config, "did_resolve_attempts", 5)),
@@ -320,7 +304,7 @@ fn insert_ipns_publish_manifest_settings(out: &mut ManifestConfigMap, config: &C
 pub fn runtime_manifest_config(config: &Config) -> ManifestConfigMap {
     let mut out = ManifestConfigMap::new();
     insert_static_manifest_defaults(&mut out);
-    insert_did_resolver_manifest_settings(&mut out, config);
+    insert_did_resolve_manifest_settings(&mut out, config);
     insert_did_publish_manifest_settings(&mut out, config);
     insert_ipns_publish_manifest_settings(&mut out, config);
     out

@@ -293,8 +293,7 @@ pub struct BootstrapKind {
     /// via `EntityNode.behaviour` instead (see `KindNode.cid`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cid: Option<IpldLink>,
-    /// How the runtime executes Wasm bytes for this kind. YAML key is `type`
-    /// (was `evaluator` in an earlier draft — same field, renamed).
+    /// How the runtime executes Wasm bytes for this kind. YAML key is `type`.
     #[serde(rename = "type", default)]
     pub kind_type: crate::entity::Evaluator,
     /// Optional kind-level behaviour source text CID. For scriptable shared

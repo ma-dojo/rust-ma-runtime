@@ -11,10 +11,10 @@
 //! blocks on a new stream it opens back to us. Inbound streams are therefore
 //! demultiplexed into pending wants and wantlist replies.
 //!
-//! The DHT runs in client mode by default (`embedded_dht_mode: client`): it
+//! The DHT runs in client mode by default (`ipfs_dht_mode: client`): it
 //! publishes this node's own IPNS records and provider announcements, and asks
 //! other nodes for records and providers, but does not accept inbound DHT
-//! queries or store third-party records. `embedded_dht_mode: server` opts in
+//! queries or store third-party records. `ipfs_dht_mode: server` opts in
 //! to answering DHT queries. Local peers on the same network are also found
 //! with mDNS and dialled directly; without that, peers behind NAT are only
 //! reachable when a circuit relay or a public address makes them dialable.
@@ -452,7 +452,7 @@ fn build_swarm(
         .iter()
         .map(|raw| {
             raw.parse::<Multiaddr>()
-                .with_context(|| format!("invalid embedded_bootstrap_peers entry {raw:?}"))
+                .with_context(|| format!("invalid ipfs_bootstrap_peers entry {raw:?}"))
         })
         .collect::<Result<Vec<_>>>()?;
     let dht_server = config.dht_server;

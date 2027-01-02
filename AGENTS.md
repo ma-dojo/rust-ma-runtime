@@ -55,7 +55,10 @@ A minimal status HTTP server runs on `127.0.0.1:5003` (configurable).
   a libp2p peer speaking Bitswap (`/ipfs/bitswap/1.2.0`) and the Kademlia DHT
   (`/ipfs/kad/1.0.0`). `ipfs_backend: kubo` keeps proxying every content
   operation to the Kubo RPC API at `kubo_rpc_url` (default
-  `http://127.0.0.1:5001`). Remote pinning works in both modes
+  `http://127.0.0.1:5001`), but it is **deprecated** and will be removed in a
+  later release; the runtime logs a startup warning when it is selected.
+  Background: <http://ipshipyard.com/blog/2026-the-end-of-ipfs-at-shipyard/>.
+  Remote pinning works in both modes
   (`src/pinning.rs`): the `kubo` backend delegates to a service registered in
   Kubo by name, while the `embedded` backend speaks the IPFS Pinning Service
   API (PSA) directly using the service definition in the shared `pin.yaml`
@@ -82,9 +85,9 @@ A minimal status HTTP server runs on `127.0.0.1:5003` (configurable).
   pinned root (and the IPNS target CID) is announced to the DHT as a provider
   record, with retries while it looks transient. IPNS records are replicated to
   the DHT (quorum 3). The DHT runs in **client mode by default**
-  (`embedded_dht_mode: client`): it publishes its own records/providers and
+  (`ipfs_dht_mode: client`): it publishes its own records/providers and
   queries others, but does not answer inbound DHT queries or store third-party
-  records; `embedded_dht_mode: server` opts in. The peer identity is the
+  records; `ipfs_dht_mode: server` opts in. The peer identity is the
   runtime's `ipns_secret_key`, so its libp2p PeerId equals its `did:ma` IPNS
   name. Local peers are found via mDNS and dialled directly; remote peers are
   found through DHT provider records and fetched with Bitswap (a circuit relay
@@ -318,11 +321,11 @@ These live in `config.extra` (plain YAML keys in `ma.yaml`):
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `ipfs_backend` | string | `embedded` | `embedded` or `kubo` |
-| `embedded_data_dir` | string | `$XDG_DATA_HOME/ma/ipfs` | Shared block store, pins and local IPNS records |
-| `embedded_max_store_bytes` | u64 | 256 MiB | Quota for cached (unpinned) blocks; pinned content is exempt |
-| `embedded_dht_mode` | string | `client` | `client` or `server` |
-| `embedded_bootstrap_peers` | list of multiaddrs | none | Extra peers to dial and use for DHT bootstrapping, added to the public `bootstrap.libp2p.io` peers; `[]` adds none (the public peers remain) |
-| `embedded_swarm_port` | u16 | `0` (dial-only) | TCP port to listen on for IPFS peers, e.g. `4011` (avoid Kubo's `4001`) |
+| `ipfs_data_dir` | string | `$XDG_DATA_HOME/ma/ipfs` | Shared block store, pins and local IPNS records |
+| `ipfs_max_store_bytes` | u64 | 256 MiB | Quota for cached (unpinned) blocks; pinned content is exempt |
+| `ipfs_dht_mode` | string | `client` | `client` or `server` |
+| `ipfs_bootstrap_peers` | list of multiaddrs | none | Extra peers to dial and use for DHT bootstrapping, added to the public `bootstrap.libp2p.io` peers; `[]` adds none (the public peers remain) |
+| `ipfs_swarm_port` | u16 | `0` (dial-only) | TCP port to listen on for IPFS peers, e.g. `4011` (avoid Kubo's `4001`) |
 | `pin_remote_file` | string | `$XDG_CONFIG_HOME/ma/pin.yaml` | Pointer to the shared remote pinning config file; relative paths resolve against the directory holding `ma.yaml` |
 
 All remote pinning settings (`pin_remote`, `service`, `api_url`, `api_secret`,
@@ -369,8 +372,7 @@ boundary: any installed kind can read its own config map.
 | `kubo_key_alias` | string | IPNS key alias in Kubo |
 | `log_level` | string | Log level for the log file |
 | `log_level_stdout` | string | Log level for stdout |
-| `did_resolver_positive_ttl_secs` | u64 | Legacy — no longer consulted; DID documents are cached in-process (see `did_refresh_interval_secs`) |
-| `did_resolver_negative_ttl_secs` | u64 | Legacy — no longer consulted; failed resolutions are not cached |
+| `did_refresh_interval_secs` | u64 | Interval for checking runtime-cached DID documents against IPFS (see `did_refresh_interval_secs` semantics in REFERENCE.md) |
 | `log_file` | string or null | Path to log file |
 | `root_cid` | string | Runtime manifest head CID; read at startup and updated whenever the head changes |
 
