@@ -40,6 +40,11 @@ override_dh_auto_test:
 override_dh_auto_install:
 	install -D -m 0755 $(TARGET_DIR)/release/ma debian/ma/usr/bin/ma
 
+# Keep the shipped Markdown documentation plain (see debian/docs), so it can be
+# read and searched directly under /usr/share/doc/ma without gunzip.
+override_dh_compress:
+	dh_compress -X.md
+
 # The package ships the instance template unit ma@.service. Instance
 # enablement and the migration from the pre-template ma.service live in
 # debian/ma.postinst, so debhelper must not try to enable or start the

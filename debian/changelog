@@ -5,6 +5,8 @@ ma-runtime (0.8.2) unstable; urgency=medium
     sets XDG_DATA_HOME=/var/lib, the data directory no longer follows the log
     file's directory, and pin updates and GC take a store lock so instances
     sharing the store cannot drop each other's pins
+  * Ship the README, HOWTO, REFERENCE, CONTRIBUTING and CLA Markdown docs in
+    /usr/share/doc/ma
 
  -- Lars Bahner <bahner@debian.org>  Sat, 02 Jan 2027 13:00:00 +0100
 
