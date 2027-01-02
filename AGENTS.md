@@ -3,6 +3,10 @@
 ## Agent rules
 
 - **Never modify files outside the current workspace without explicit user approval.** Always ask first.
+- **Bump `debian/changelog` on every release.** `Cargo.toml`'s `version` and the
+  top `debian/changelog` entry (`ma-runtime (x.y.z)`) must always name the same
+  version. A release bumps both in the same commit; never tag a release whose
+  Debian version is still the previous one. See [Releasing](#releasing).
 - Write DRY, KISS code: avoid duplicated logic and prefer the simplest
   implementation that meets the requirement.
 
@@ -647,6 +651,33 @@ typically from a plugin's `init()` when `lifecycle == "new"` or always on init.
 - All files written by ma-core (config, bundle) use mode `0600`.
 - The `iroh_secret_key` is only for the iroh QUIC transport layer; it is
   distinct from `ipns_secret_key` which roots the `did:ma` identity.
+
+## Releasing
+
+Every release touches **three** version places; missing the third is the
+classic mistake (0.8.0 was tagged while `debian/changelog` still said 0.7.20,
+so the `.deb` shipped with a stale version and the next release had to be
+0.8.1):
+
+1. `Cargo.toml` — `[package] version = "x.y.z"`
+2. `Cargo.lock` — the `ma-runtime` entry's `version` (keep in sync with
+   `Cargo.toml`; `cargo release` does 1 and 2)
+3. `debian/changelog` — a new top entry, `ma-runtime (x.y.z) unstable;
+   urgency=medium`, listing **all** user-visible changes since the previous
+   entry, ending with `-- Name <email>  Day, DD Mon YYYY HH:MM:SS +nnnn`.
+   The commit message is conventionally `chore: Release ma-runtime version
+   x.y.z`, tag `vx.y.z`.
+
+`debian/changelog` is the Debian package version source — nothing else in
+`debian/` carries a version. Check before tagging:
+
+```sh
+cargo pkgid | cut -d@ -f2 ; head -1 debian/changelog
+```
+
+If an earlier release was tagged without a changelog bump, roll the stale
+unreleased entry's bullets into the new version's entry rather than keeping a
+version in the changelog that was never released.
 
 ## Internationalisation — `src/i18n.rs` + `i18n/`
 
