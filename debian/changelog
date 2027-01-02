@@ -1,11 +1,14 @@
-ma-runtime (0.7.20) unstable; urgency=medium
+ma-runtime (0.8.1) unstable; urgency=medium
 
   * Enable ma@ma.service with systemctl instead of deb-systemd-helper, which
     cannot resolve an instance unit name to its template
   * Pass --config /etc/ma/%i.yaml and --log-file /var/log/ma/%i.log explicitly
     in ma@.service
+  * Evaluate ACLs in the spec order and normalise callers once
+  * Build against ma-core 0.16 (did:ma 1.1)
+  * Use nanoid-style message ids and a positive expiry for local messages
 
- -- Lars Bahner <bahner@debian.org>  Fri, 01 Jan 2027 14:00:00 +0100
+ -- Lars Bahner <bahner@debian.org>  Sat, 02 Jan 2027 12:00:00 +0100
 
 ma-runtime (0.7.19) unstable; urgency=medium
 
