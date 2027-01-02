@@ -312,7 +312,9 @@ follow XDG paths via ma-core:
 `secret_bundle_passphrase` must be set (env `MA_SECRET_BUNDLE_PASSPHRASE`, or in the YAML config).
 
 `kubo_rpc_url` defaults to `http://127.0.0.1:5001` (used by the `kubo`
-backend only).
+backend only). The runtime writes `ma.yaml` only through
+`config_file::save_config`, which strips the ma-core pin fields and, on the
+`embedded` backend, the Kubo RPC settings.
 
 ### Embedded content node keys
 
@@ -328,11 +330,18 @@ These live in `config.extra` (plain YAML keys in `ma.yaml`):
 | `ipfs_swarm_port` | u16 | `0` (dial-only) | TCP port to listen on for IPFS peers, e.g. `4011` (avoid Kubo's `4001`) |
 | `pin_remote_file` | string | `$XDG_CONFIG_HOME/ma/pin.yaml` | Pointer to the shared remote pinning config file; relative paths resolve against the directory holding `ma.yaml` |
 
-All remote pinning settings (`pin_remote`, `service`, `api_url`, `api_secret`,
-`pin_remote_name`, `pin_overwrite`) live in the shared `pin.yaml`, not in
-`ma.yaml`; `pin_remote_file` is the only pin key in `ma.yaml`. The file is
+All remote pinning settings (`pin_remote`, `pin_remote_service`,
+`pin_remote_api_url`, `pin_remote_api_secret`, `pin_remote_name`,
+`pin_remote_overwrite`) live in the shared `pin.yaml`, not in `ma.yaml`; every
+key carries the `pin_remote_` namespace it would have in `ma.yaml`, so the file
+is a lift-out of those keys (remote pinning is its own concern, distinct from
+any local pinning settings), and unknown keys are rejected. `pin_remote_file`
+is the
+only pin key that stays in `ma.yaml`. The file is
 read-only input: the runtime never writes it. The ma-core
-`pin_remote*`/`pin_overwrite` fields in `ma.yaml` are ignored. See
+`pin_remote*`/`pin_overwrite` fields in `ma.yaml` are ignored, and the runtime
+never writes them back when it saves `ma.yaml` (they exist only as read-only
+input from `pin.yaml`). See
 [Remote pinning](REFERENCE.md#remote-pinning). Keep that file mode `0600`.
 
 ### Config key categories

@@ -272,7 +272,7 @@ docker compose up
 `MA_PIN_REMOTE_SERVICE` is the Kubo service name, `MA_PIN_REMOTE_API_URL` is the
 service API endpoint, and `MA_PIN_REMOTE_API_SECRET` is its API key. The `ma`
 container registers the named service with Kubo if it is absent. Existing
-services are preserved. `pin_overwrite` defaults to `true`: publication
+services are preserved. `pin_remote_overwrite` defaults to `true`: publication
 reconciles the managed pin by listing the service once, adding the fresh pin
 only when the managed name does not already hold that CID, and then removing
 every other record that belongs to the same managed name (the old CID under the
@@ -288,13 +288,13 @@ The runtime itself reads its pinning settings from the shared pin config file
 (`$XDG_CONFIG_HOME/ma/pin.yaml`) and never writes it. Mount it read-only into
 the container, e.g.
 `- ./pin.yaml:/home/ma/.config/ma/pin.yaml:ro`. For this `kubo` flow it only
-needs `pin_remote: true` and a `service` matching `MA_PIN_REMOTE_SERVICE`:
+needs `pin_remote: true` and a `pin_remote_service` matching `MA_PIN_REMOTE_SERVICE`:
 
 ```yaml
 pin_remote: true
-service: pinata
+pin_remote_service: pinata
 # pin_remote_name: ma-runtime-docker
-# pin_overwrite: true
+# pin_remote_overwrite: true
 ```
 
 That flow targets the `kubo` content backend (the Compose default), which is
@@ -309,11 +309,11 @@ Put the full pinning settings in the same read-only pin config file
 
 ```yaml
 pin_remote: true
-service: pinata
-api_url: https://api.pinata.cloud/psa
-api_secret: ...
+pin_remote_service: pinata
+pin_remote_api_url: https://api.pinata.cloud/psa
+pin_remote_api_secret: ...
 # pin_remote_name: my-pins
-# pin_overwrite: true
+# pin_remote_overwrite: true
 ```
 
 Keep that file mode `0600`. `pin_remote_file` is the only pin key in `ma.yaml`.

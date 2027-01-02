@@ -191,7 +191,7 @@ pub fn persist_root_cid(config: &mut Config, root_cid: &str) -> Result<()> {
     config
         .extra
         .insert("root_cid", serde_yaml::Value::String(root_cid.to_string()));
-    config.save()?;
+    crate::config_file::save_config(config)?;
     Ok(())
 }
 

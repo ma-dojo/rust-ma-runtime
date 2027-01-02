@@ -519,7 +519,7 @@ async fn handle_config_key_set(
             .await;
         }
         set_daemon_config_key(&mut *ctx.shared_config.write().await, &key, &yaml_val);
-        let save_result = ctx.shared_config.read().await.save();
+        let save_result = crate::config_file::save_config(&*ctx.shared_config.read().await);
         if let Err(e) = save_result {
             warn!(key = %key, error = %e, "failed to save config.yaml after CRUD update");
         }
@@ -544,7 +544,7 @@ async fn handle_config_key_set(
             }
         }
         set_daemon_config_key(&mut *ctx.shared_config.write().await, &key, &yaml_val);
-        let save_result = ctx.shared_config.read().await.save();
+        let save_result = crate::config_file::save_config(&*ctx.shared_config.read().await);
         if let Err(e) = save_result {
             warn!(key = %key, error = %e, "failed to save config.yaml after CRUD update");
         }

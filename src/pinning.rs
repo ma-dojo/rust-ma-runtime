@@ -32,26 +32,33 @@ pub struct RemotePin {
 ///
 /// The file is shared by every runtime on a machine, so every remote pinning
 /// setting lives here instead of in the per-instance `ma.yaml`; only the
-/// optional `pin_remote_file` path stays in `ma.yaml`. The `embedded` backend
-/// needs `api_url` and `api_secret`; the `kubo` backend needs `service`, the
-/// name of a service registered in Kubo. `pin_remote` enables remote pinning
-/// (default `false`) and `pin_overwrite` defaults to `true`. When
-/// `pin_remote_name` is unset the managed pin names derive from the runtime
-/// slug, so several instances can share one service file.
+/// optional `pin_remote_file` path stays in `ma.yaml`. Every key carries the
+/// `pin_remote_` namespace it would have in `ma.yaml`, so the file is a clean
+/// lift-out of those keys rather than a second naming scheme: remote pinning
+/// is a distinct concern from any future local pinning settings. The `embedded`
+/// backend needs `pin_remote_api_url` and `pin_remote_api_secret`; the `kubo`
+/// backend needs `pin_remote_service`, the name of a service registered in
+/// Kubo. `pin_remote` enables remote pinning (default `false`) and
+/// `pin_remote_overwrite` defaults to `true`. When `pin_remote_name` is unset
+/// the managed pin names derive from the runtime slug, so several instances can
+/// share one service file. Unknown keys are rejected.
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+// Every field name mirrors its `pin_remote_`-prefixed YAML key verbatim.
+#[allow(clippy::struct_field_names)]
 pub struct PinSettings {
     #[serde(default)]
     pub pin_remote: Option<bool>,
     #[serde(default)]
-    pub service: Option<String>,
+    pub pin_remote_service: Option<String>,
     #[serde(default)]
-    pub api_url: Option<String>,
+    pub pin_remote_api_url: Option<String>,
     #[serde(default)]
-    pub api_secret: Option<String>,
+    pub pin_remote_api_secret: Option<String>,
     #[serde(default)]
     pub pin_remote_name: Option<String>,
     #[serde(default)]
-    pub pin_overwrite: Option<bool>,
+    pub pin_remote_overwrite: Option<bool>,
 }
 
 fn trimmed_opt(value: Option<String>) -> Option<String> {
@@ -71,9 +78,9 @@ impl PinSettings {
         let raw: Self =
             serde_yaml::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?;
         Ok(Some(Self {
-            service: trimmed_opt(raw.service),
-            api_url: trimmed_opt(raw.api_url),
-            api_secret: trimmed_opt(raw.api_secret),
+            pin_remote_service: trimmed_opt(raw.pin_remote_service),
+            pin_remote_api_url: trimmed_opt(raw.pin_remote_api_url),
+            pin_remote_api_secret: trimmed_opt(raw.pin_remote_api_secret),
             pin_remote_name: trimmed_opt(raw.pin_remote_name),
             ..raw
         }))
@@ -84,10 +91,10 @@ impl PinSettings {
         self.pin_remote.unwrap_or(false)
     }
 
-    /// Whether stale records under the managed name are removed (`pin_overwrite`,
-    /// default `true`).
+    /// Whether stale records under the managed name are removed
+    /// (`pin_remote_overwrite`, default `true`).
     pub fn overwrite(&self) -> bool {
-        self.pin_overwrite.unwrap_or(true)
+        self.pin_remote_overwrite.unwrap_or(true)
     }
 }
 
@@ -439,10 +446,22 @@ mod tests {
             .unwrap();
         let file: PinSettings = serde_yaml::from_str(&raw).expect("pin.example.yaml must parse");
         assert!(file.is_enabled());
-        assert_eq!(file.service.as_deref(), Some("pinata"));
-        assert!(file.api_url.is_some());
-        assert!(file.api_secret.is_some());
+        assert_eq!(file.pin_remote_service.as_deref(), Some("pinata"));
+        assert!(file.pin_remote_api_url.is_some());
+        assert!(file.pin_remote_api_secret.is_some());
         assert!(file.overwrite());
+    }
+
+    #[test]
+    fn keys_outside_the_pin_remote_namespace_are_rejected() {
+        for raw in [
+            "pin_remote: true\nservice: pinata\n",
+            "pin_remote: true\npin_api_url: https://pins.example/psa\n",
+            "pin_remote: true\npin_overwrite: false\n",
+        ] {
+            serde_yaml::from_str::<PinSettings>(raw)
+                .expect_err("pin.yaml keys must carry the pin_remote_ namespace");
+        }
     }
 
     fn kubo_service(kubo: &MockKubo, service: &str) -> RemotePinService {

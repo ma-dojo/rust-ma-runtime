@@ -49,16 +49,28 @@ fn install_embedded(node: Arc<EmbeddedNode>) -> Result<()> {
         .map_err(|_| anyhow!("embedded content node already installed"))
 }
 
+fn configured_backend(config: &Config) -> &str {
+    config
+        .extra
+        .get("ipfs_backend")
+        .and_then(serde_yaml::Value::as_str)
+        .unwrap_or("embedded")
+}
+
+/// Whether `config` selects the embedded content backend.
+///
+/// `ipfs_backend` defaults to `embedded`; only an explicit `kubo` selects
+/// Kubo, so the Kubo RPC settings are meaningful only then.
+pub fn config_uses_embedded(config: &Config) -> bool {
+    !configured_backend(config).eq_ignore_ascii_case("kubo")
+}
+
 /// Select and install the content backend from configuration.
 ///
 /// `ipfs_backend` defaults to `embedded`; set it to `kubo` to keep proxying
 /// every content operation to the Kubo RPC API at `kubo_rpc_url`.
 pub fn install_backend_from_config(config: &Config) -> Result<()> {
-    let backend = config
-        .extra
-        .get("ipfs_backend")
-        .and_then(serde_yaml::Value::as_str)
-        .unwrap_or("embedded");
+    let backend = configured_backend(config);
     if backend.eq_ignore_ascii_case("kubo") {
         tracing::warn!(
             kubo_rpc_url = %config.kubo_rpc_url,

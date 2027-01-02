@@ -715,7 +715,7 @@ pub fn persist_owners_to_config(path: &std::path::Path, owners: &[String]) -> an
     let owners_val = serde_yaml::to_value(owners)?;
     config.extra.insert("owners", owners_val);
 
-    config.save()?;
+    crate::config_file::save_config(&config)?;
     Ok(())
 }
 

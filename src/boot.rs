@@ -47,6 +47,10 @@ pub fn generate_and_persist_headless_config(ma_args: &MaArgs) -> Result<()> {
     bundle
         .save(&bundle_path, passphrase)
         .context("failed to re-save bundle with 'runtime_ipns' key")?;
+    // Rewrite through the runtime's saver so the generated config carries
+    // neither the ma-core pin fields (read-only from pin.yaml) nor Kubo keys
+    // on the default embedded backend.
+    crate::config_file::save_config(&config)?;
     Ok(())
 }
 

@@ -2,6 +2,7 @@ mod acl;
 mod behaviour;
 mod boot;
 mod bootstrap;
+mod config_file;
 mod content;
 mod crud;
 mod dispatch;

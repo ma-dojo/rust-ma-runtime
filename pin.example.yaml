@@ -5,19 +5,23 @@
 # path resolves against the directory holding that ma.yaml. `pin_remote_file`
 # is the only pin key that stays in ma.yaml.
 #
-# Keep this file mode 0600: api_secret is a bearer token.
+# Every key carries the `pin_remote_` namespace it would have in ma.yaml, so
+# the file is a lift-out of those keys: remote pinning is its own concern, and
+# unknown keys are rejected.
 #
-# `embedded` backend: uses api_url and api_secret.
-# `kubo` backend: uses service, the name of the service registered in Kubo
-# (Kubo holds the endpoint and key itself).
+# Keep this file mode 0600: pin_remote_api_secret is a bearer token.
+#
+# `embedded` backend: uses pin_remote_api_url and pin_remote_api_secret.
+# `kubo` backend: uses pin_remote_service, the name of the service registered
+# in Kubo (Kubo holds the endpoint and key itself).
 #
 # `pin_remote` defaults to false. When `pin_remote_name` is unset, managed pin
 # names derive from the runtime slug, so several instances can share this file.
-# `pin_overwrite` defaults to true.
+# `pin_remote_overwrite` defaults to true.
 
 pin_remote: true
-service: pinata
-api_url: https://api.pinata.cloud/psa
-api_secret: replace-with-your-pinning-service-token
+pin_remote_service: pinata
+pin_remote_api_url: https://api.pinata.cloud/psa
+pin_remote_api_secret: replace-with-your-pinning-service-token
 # pin_remote_name: my-pins
-# pin_overwrite: true
+# pin_remote_overwrite: true

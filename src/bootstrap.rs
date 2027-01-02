@@ -46,7 +46,7 @@ fn daily_pin_name(base: impl Into<String>) -> String {
 
 /// Default remote pin name for the runtime root manifest.
 ///
-/// Date-stamped so each day keeps one backup. Within a day `pin_overwrite`
+/// Date-stamped so each day keeps one backup. Within a day `pin_remote_overwrite`
 /// replaces the earlier pin under the same name.
 pub fn default_remote_root_pin_name(slug: &str) -> String {
     daily_pin_name(format!("ma-runtime-{slug}-root"))
@@ -159,8 +159,8 @@ struct RemotePinSetup {
 ///
 /// Every remote pinning setting comes from that file; `pin_remote` in
 /// `ma.yaml` and the other ma-core pin fields are ignored. The `embedded`
-/// backend needs `api_url` plus `api_secret`; the `kubo` backend needs
-/// `service`.
+/// backend needs `pin_remote_api_url` plus `pin_remote_api_secret`; the `kubo`
+/// backend needs `pin_remote_service`.
 fn remote_pin_setup(config: &ma_core::Config, embedded: bool) -> Option<RemotePinSetup> {
     let settings = match pin_settings(config) {
         Ok(Some(settings)) => settings,
@@ -180,12 +180,12 @@ fn remote_pin_setup(config: &ma_core::Config, embedded: bool) -> Option<RemotePi
     let overwrite = settings.overwrite();
     let service = if embedded {
         settings
-            .api_url
-            .zip(settings.api_secret)
+            .pin_remote_api_url
+            .zip(settings.pin_remote_api_secret)
             .map(|(api_url, token)| crate::pinning::RemotePinService::PinningApi { api_url, token })
     } else {
         settings
-            .service
+            .pin_remote_service
             .map(|service| crate::pinning::RemotePinService::Kubo {
                 kubo_url: config.kubo_rpc_url.clone(),
                 service,
@@ -1559,7 +1559,7 @@ mod tests {
     fn configured_pin_name_applies_to_root_and_derives_the_did_name() {
         let file = temp_pin_file(
             "configured-name",
-            "pin_remote: true\nservice: pinata\npin_remote_name: my-pins\npin_overwrite: true\n",
+            "pin_remote: true\npin_remote_service: pinata\npin_remote_name: my-pins\npin_remote_overwrite: true\n",
         );
         let config = config_with_pin_file(&file);
 
@@ -1596,7 +1596,7 @@ mod tests {
     fn embedded_remote_pin_reads_settings_from_pin_file() {
         let file = temp_pin_file(
             "embedded-pin",
-            "pin_remote: true\nservice: pinata\napi_url: https://pins.example/psa\napi_secret: token\n",
+            "pin_remote: true\npin_remote_service: pinata\npin_remote_api_url: https://pins.example/psa\npin_remote_api_secret: token\n",
         );
         let config = config_with_pin_file(&file);
 
@@ -1611,7 +1611,7 @@ mod tests {
     fn embedded_remote_pin_requires_api_credentials() {
         let file = temp_pin_file(
             "embedded-pin-no-secret",
-            "pin_remote: true\napi_url: https://pins.example/psa\n",
+            "pin_remote: true\npin_remote_api_url: https://pins.example/psa\n",
         );
         let config = config_with_pin_file(&file);
 
@@ -1623,7 +1623,7 @@ mod tests {
     fn kubo_remote_pin_uses_settings_from_pin_file() {
         let file = temp_pin_file(
             "kubo-pin",
-            "pin_remote: true\nservice: pinata\npin_overwrite: false\n",
+            "pin_remote: true\npin_remote_service: pinata\npin_remote_overwrite: false\n",
         );
         let config = config_with_pin_file(&file);
 
@@ -1636,7 +1636,7 @@ mod tests {
 
     #[test]
     fn pin_settings_in_ma_yaml_are_ignored() {
-        let file = temp_pin_file("ma-yaml-ignored", "service: pinata\n");
+        let file = temp_pin_file("ma-yaml-ignored", "pin_remote_service: pinata\n");
         let config = ma_core::Config::from_yaml_str(&format!(
             "slug: sky\npin_remote: true\npin_remote_service: pinata\npin_remote_name: my-pins\npin_overwrite: false\npin_remote_file: {}\n",
             file.display()
@@ -1654,7 +1654,7 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("create temp config dir");
         std::fs::write(
             dir.join("pin.yaml"),
-            "pin_remote: true\napi_url: https://pins.example/psa\napi_secret: token\n",
+            "pin_remote: true\npin_remote_api_url: https://pins.example/psa\npin_remote_api_secret: token\n",
         )
         .expect("write pin config file");
         let mut config = ma_core::Config::from_yaml_str("slug: sky\npin_remote_file: pin.yaml\n")
