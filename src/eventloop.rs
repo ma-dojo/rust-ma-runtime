@@ -28,7 +28,7 @@ use crate::entity::{
 };
 use crate::ipfs::IpfsServiceState;
 use crate::manifest::ManifestWriter;
-use crate::plugin::{EntityPlugin, EntityRegistry};
+use crate::plugin::{DispatchResult, EntityPlugin, EntityRegistry};
 use crate::routing::{
     local_actor_url, local_target_fragment, resolve_routed_owner, resolve_sender_in,
 };
@@ -222,32 +222,46 @@ async fn dispatch_local_plugin_envelope(args: LocalDispatchArgs) {
         }
     };
 
+    let create_ctx = side_effects.as_ref().map(|side_effects| CreateCtx {
+        entity_registry: &entity_registry,
+        manifest_writer: &manifest_writer,
+        kubo_url: &kubo_url,
+        our_did: &our_did,
+        side_effects,
+    });
+    apply_local_dispatch_effects(&entity, result, create_ctx, &kubo_url, &manifest_writer).await;
+}
+
+/// Persist any state a local dispatch queued and service its `ma_create_entity`
+/// requests.
+async fn apply_local_dispatch_effects(
+    entity: &Arc<EntityPlugin>,
+    result: DispatchResult,
+    create_ctx: Option<CreateCtx<'_>>,
+    kubo_url: &str,
+    manifest_writer: &ManifestWriter,
+) {
     if let Some(state_bytes) = result.pending_state {
         entity.spawn_state_persist(
-            kubo_url.clone(),
+            kubo_url.to_string(),
             manifest_writer.clone(),
             state_bytes,
             "plugin envelope",
         );
     }
 
-    if let Some(side_effects) = side_effects {
-        let ctx = CreateCtx {
-            entity_registry: &entity_registry,
-            manifest_writer: &manifest_writer,
-            kubo_url: &kubo_url,
-            our_did: &our_did,
-            side_effects: &side_effects,
-        };
-        for req in result.create_requests {
-            handle_create_request(req, &entity, &ctx).await;
+    let Some(ctx) = create_ctx else {
+        if !result.create_requests.is_empty() {
+            warn!(
+                count = result.create_requests.len(),
+                "{}",
+                crate::i18n::t("plugin-envelope-create-requests-ignored")
+            );
         }
-    } else if !result.create_requests.is_empty() {
-        warn!(
-            count = result.create_requests.len(),
-            "{}",
-            crate::i18n::t("plugin-envelope-create-requests-ignored")
-        );
+        return;
+    };
+    for req in result.create_requests {
+        handle_create_request(req, entity, &ctx).await;
     }
 }
 
