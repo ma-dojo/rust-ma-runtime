@@ -1123,6 +1123,19 @@ checklist using ordinary `ipfs` commands — is
   dialable public address (`/ip4/203.0.113.7/tcp/4011`). They are added before
   any provider record is published, and a `/p2p/…` suffix is stripped. Only
   useful together with a non-zero `ipfs_swarm_port`.
+- Established libp2p connections are capped (512 total, 448 inbound) and surplus
+  connections are trimmed from 448 down to 384, oldest first. Bootstrap, mDNS
+  and known-good peers, peers with a pending Bitswap want, peers with Bitswap
+  activity in the last 30 s and connections younger than 10 s are never trimmed.
+  Trimming leaves headroom for the
+  runtime's own outbound DHT dials and for clients fetching its pinned content;
+  without it a seed whose inbound DHT peers fill the cap refuses both, and its
+  provider records time out.
+- The Kademlia in-memory record store is bounded (4096 value records and 4096
+  distinct provider keys). Third-party entries, which fill the store quickly on
+  a public DHT server, are evicted oldest first; the runtime's own IPNS and
+  provider records are never evicted, and an overflowing inbound third-party
+  record is dropped silently instead of logging `MaxProvidedKeys`/`MaxRecords`.
 - Remote pinning is specified separately: [Remote pinning](#remote-pinning).
 
 ### Seed node

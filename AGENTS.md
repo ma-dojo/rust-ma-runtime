@@ -85,7 +85,16 @@ A minimal status HTTP server runs on `127.0.0.1:5003` (configurable).
   pinned root (and the IPNS target CID) is announced to the DHT as a provider
   record, with retries while it looks transient; the pinned roots are
   re-announced once on the first listen address, because a provider record
-  published before the listener is up carries no dialable address. A block
+  published before the listener is up carries no dialable address. Established
+  libp2p connections are capped (512 total, 448 inbound) and trimmed back to
+  384, oldest first, when they reach 448, skipping bootstrap, mDNS and
+  known-good peers, peers with a pending want, peers with recent Bitswap
+  activity and connections younger than 10 s — so
+  a seed whose inbound DHT peers fill the cap still has room for its own DHT
+  dials and for clients fetching its content. The Kademlia record store is
+  bounded and evicts third-party entries oldest-first, so the public DHT server
+  flood cannot fill it, crowd out the runtime's own IPNS/provider records, or
+  spam `MaxProvidedKeys` at info. A block
   that neither the local store nor any IPFS peer provides is fetched over an
   HTTP gateway (`ipfs_gateway_url`, default the bundled ma-core gateway) and
   verified against its CID before it is cached. IPNS records are replicated to

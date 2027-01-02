@@ -19,10 +19,10 @@
 //! with mDNS and dialled directly; without that, peers behind NAT are only
 //! reachable when a circuit relay or a public address makes them dialable.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use cid::multihash::Multihash;
@@ -32,6 +32,7 @@ use libp2p::futures::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use libp2p::futures::StreamExt;
 use libp2p::identify;
 use libp2p::identity::Keypair;
+use libp2p::kad::store::RecordStore;
 use libp2p::kad::{self, store::MemoryStore, Quorum, Record};
 use libp2p::mdns;
 use libp2p::multiaddr::Protocol;
@@ -79,7 +80,26 @@ const MAX_WANTED_PEERS: usize = 8;
 /// descriptor; DHT lookups and provider announcements dial many peers, so
 /// without a cap a busy node exhausts its fd limit (breaking iroh, logging
 /// and Wasm plugin creation).
-const MAX_ESTABLISHED_CONNECTIONS: u32 = 128;
+const MAX_ESTABLISHED_CONNECTIONS: u32 = 512;
+
+/// Established connection count above which surplus connections are trimmed.
+///
+/// The hard cap alone leaves a DHT server that inbound peers fill refusing
+/// both the runtime's own outbound queries and clients fetching its content.
+/// Trimming back to [`CONNECTION_LOW_WATER`] keeps headroom for both instead of
+/// sitting at [`MAX_ESTABLISHED_CONNECTIONS`].
+const CONNECTION_HIGH_WATER: u32 = 448;
+
+/// Established connection count trimming returns to.
+const CONNECTION_LOW_WATER: u32 = 384;
+
+/// A connection younger than this is never trimmed, so a client can complete
+/// peer identification and send its first Bitswap want instead of losing the
+/// connection to the inbound DHT flood.
+const CONNECTION_GRACE: Duration = Duration::from_secs(10);
+
+/// A peer with Bitswap traffic within this window is never trimmed.
+const CONNECTION_ACTIVE_WINDOW: Duration = Duration::from_secs(30);
 
 /// Cap on simultaneous connections to one peer.
 const MAX_CONNECTIONS_PER_PEER: u32 = 4;
@@ -150,6 +170,9 @@ pub struct Network {
     listen_addrs: Arc<Mutex<Vec<Multiaddr>>>,
     announce_addrs: Vec<Multiaddr>,
     dht_server: bool,
+    /// When each peer last exchanged Bitswap traffic, shared with the swarm
+    /// task's connection trimming.
+    activity: Arc<Mutex<HashMap<PeerId, Instant>>>,
 }
 
 /// The IPFS peer's identity and dialable addresses, for the status endpoint.
@@ -180,9 +203,14 @@ impl Network {
         let local_peers = Arc::new(Mutex::new(Vec::new()));
         let good_peers = Arc::new(Mutex::new(Vec::new()));
         let listen_addrs = Arc::new(Mutex::new(Vec::new()));
+        let activity = Arc::new(Mutex::new(HashMap::new()));
         let state = SwarmState {
             local_peers: Arc::clone(&local_peers),
+            good_peers: Arc::clone(&good_peers),
             listen_addrs: Arc::clone(&listen_addrs),
+            bootstrap_peers: bootstrap_peers.clone(),
+            wants: Arc::clone(&wants),
+            activity: Arc::clone(&activity),
             store: Some(Arc::clone(&store)),
             ..SwarmState::default()
         };
@@ -193,7 +221,6 @@ impl Network {
             incoming,
             control.clone(),
             store,
-            Arc::clone(&wants),
             state,
         ));
 
@@ -218,6 +245,7 @@ impl Network {
             listen_addrs,
             announce_addrs: announce.iter().map(dialable_address).collect(),
             dht_server: config.dht_server,
+            activity,
         })
     }
 
@@ -427,7 +455,9 @@ impl Network {
         let mut control = self.control.clone();
         let wants = Arc::clone(&self.wants);
         let good_peers = Arc::clone(&self.good_peers);
+        let activity = Arc::clone(&self.activity);
         set.spawn(async move {
+            mark_activity(&activity, peer);
             debug!(
                 %peer,
                 %cid,
@@ -501,6 +531,15 @@ fn remember_peer(good_peers: &Mutex<Vec<PeerId>>, peer: PeerId) {
     peers.truncate(GOOD_PEERS);
 }
 
+/// Record that a peer is exchanging Bitswap traffic now, so connection
+/// trimming does not close it mid-transfer.
+fn mark_activity(activity: &Mutex<HashMap<PeerId, Instant>>, peer: PeerId) {
+    activity
+        .lock()
+        .expect("activity lock poisoned")
+        .insert(peer, Instant::now());
+}
+
 /// The assembled swarm, its stream control, and the parsed addresses and peers
 /// that configured it.
 struct SwarmParts {
@@ -537,7 +576,7 @@ fn build_swarm(config: &NetworkConfig) -> Result<SwarmParts> {
             kad_config.set_query_timeout(Duration::from_secs(20));
             kad_config.set_max_packet_size(KAD_MAX_PACKET_SIZE);
             let mut kad =
-                kad::Behaviour::with_config(peer_id, MemoryStore::new(peer_id), kad_config);
+                kad::Behaviour::with_config(peer_id, BoundedStore::new(peer_id), kad_config);
             let mode = if dht_server {
                 kad::Mode::Server
             } else {
@@ -547,6 +586,7 @@ fn build_swarm(config: &NetworkConfig) -> Result<SwarmParts> {
             let mdns = mdns::tokio::Behaviour::new(mdns::Config::default(), peer_id)?;
             let limits = libp2p::connection_limits::ConnectionLimits::default()
                 .with_max_established(Some(MAX_ESTABLISHED_CONNECTIONS))
+                .with_max_established_incoming(Some(CONNECTION_HIGH_WATER))
                 .with_max_established_per_peer(Some(MAX_CONNECTIONS_PER_PEER))
                 .with_max_pending_incoming(Some(MAX_PENDING_CONNECTIONS))
                 .with_max_pending_outgoing(Some(MAX_PENDING_CONNECTIONS));
@@ -673,16 +713,207 @@ mod behaviour {
     // reached for that behaviour, so silence the lint for this module.
     #![allow(unreachable_code)]
 
-    use super::{identify, kad, mdns, MemoryStore, NetworkBehaviour};
+    use super::{identify, kad, mdns, BoundedStore, NetworkBehaviour};
 
     #[derive(NetworkBehaviour)]
     pub struct Behaviour {
         pub identify: identify::Behaviour,
-        pub kad: kad::Behaviour<MemoryStore>,
+        pub kad: kad::Behaviour<BoundedStore>,
         pub mdns: mdns::tokio::Behaviour,
         pub relay: libp2p::relay::client::Behaviour,
         pub streams: libp2p_stream::Behaviour,
         pub limits: libp2p::connection_limits::Behaviour,
+    }
+}
+
+/// A Kademlia record store with a bounded, evicting set of third-party entries.
+///
+/// `MemoryStore` refuses new records once it reaches its key limits, and
+/// libp2p-kad logs every refused inbound provider record at `info`. On a DHT
+/// server the public flood of third-party records fills both limits within
+/// minutes, after which the runtime can no longer store its own IPNS or
+/// provider records. This store evicts the oldest third-party record or
+/// provider key to make room, never evicts the local peer's own entries, and
+/// drops an overflowing inbound third-party record without failing the
+/// request.
+pub struct BoundedStore {
+    inner: MemoryStore,
+    local_peer: PeerId,
+    record_keys: VecDeque<kad::RecordKey>,
+    tracked_records: HashSet<kad::RecordKey>,
+    provider_keys: VecDeque<kad::RecordKey>,
+    tracked_providers: HashSet<kad::RecordKey>,
+}
+
+impl BoundedStore {
+    /// Maximum stored value records and distinct provider keys.
+    const MAX_KEYS: usize = 4096;
+
+    fn new(local_peer: PeerId) -> Self {
+        Self::with_max_keys(local_peer, Self::MAX_KEYS)
+    }
+
+    fn with_max_keys(local_peer: PeerId, max_keys: usize) -> Self {
+        let config = kad::store::MemoryStoreConfig {
+            max_records: max_keys,
+            max_provided_keys: max_keys,
+            ..kad::store::MemoryStoreConfig::default()
+        };
+        Self {
+            inner: MemoryStore::with_config(local_peer, config),
+            local_peer,
+            record_keys: VecDeque::new(),
+            tracked_records: HashSet::new(),
+            provider_keys: VecDeque::new(),
+            tracked_providers: HashSet::new(),
+        }
+    }
+
+    fn track(
+        queue: &mut VecDeque<kad::RecordKey>,
+        set: &mut HashSet<kad::RecordKey>,
+        key: kad::RecordKey,
+    ) {
+        if set.insert(key.clone()) {
+            queue.push_back(key);
+        }
+    }
+
+    /// Remove the oldest tracked third-party provider key, returning whether a
+    /// slot was actually freed (a key holding only local providers is skipped).
+    fn evict_provider_key(&mut self) -> bool {
+        while let Some(key) = self.provider_keys.pop_front() {
+            self.tracked_providers.remove(&key);
+            let mut removed = false;
+            for provider in self.inner.providers(&key) {
+                if provider.provider != self.local_peer {
+                    self.inner.remove_provider(&key, &provider.provider);
+                    removed = true;
+                }
+            }
+            if removed && self.inner.providers(&key).is_empty() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Remove the oldest tracked third-party value record, skipping a key that
+    /// now holds a local record.
+    fn evict_record_key(&mut self) -> bool {
+        while let Some(key) = self.record_keys.pop_front() {
+            self.tracked_records.remove(&key);
+            let Some(record) = self.inner.get(&key) else {
+                continue;
+            };
+            if record.publisher == Some(self.local_peer) {
+                continue;
+            }
+            self.inner.remove(&key);
+            return true;
+        }
+        false
+    }
+}
+
+impl RecordStore for BoundedStore {
+    type RecordsIter<'a>
+        = <MemoryStore as RecordStore>::RecordsIter<'a>
+    where
+        Self: 'a;
+    type ProvidedIter<'a>
+        = <MemoryStore as RecordStore>::ProvidedIter<'a>
+    where
+        Self: 'a;
+
+    fn get(&self, key: &kad::RecordKey) -> Option<std::borrow::Cow<'_, Record>> {
+        self.inner.get(key)
+    }
+
+    fn put(&mut self, record: Record) -> kad::store::Result<()> {
+        let key = record.key.clone();
+        let local = record.publisher == Some(self.local_peer);
+        match self.inner.put(record.clone()) {
+            Ok(()) => {
+                if local {
+                    self.tracked_records.remove(&key);
+                } else {
+                    Self::track(&mut self.record_keys, &mut self.tracked_records, key);
+                }
+                Ok(())
+            }
+            Err(kad::store::Error::MaxRecords) if local => {
+                while self.evict_record_key() {
+                    if self.inner.put(record.clone()).is_ok() {
+                        self.tracked_records.remove(&key);
+                        return Ok(());
+                    }
+                }
+                self.inner.put(record)
+            }
+            Err(kad::store::Error::MaxRecords) => {
+                if self.evict_record_key() {
+                    let _ = self.inner.put(record);
+                }
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn remove(&mut self, key: &kad::RecordKey) {
+        self.inner.remove(key);
+        self.tracked_records.remove(key);
+    }
+
+    fn records(&self) -> Self::RecordsIter<'_> {
+        self.inner.records()
+    }
+
+    fn add_provider(&mut self, record: kad::ProviderRecord) -> kad::store::Result<()> {
+        let key = record.key.clone();
+        let local = record.provider == self.local_peer;
+        match self.inner.add_provider(record.clone()) {
+            Ok(()) => {
+                if local {
+                    self.tracked_providers.remove(&key);
+                } else {
+                    Self::track(&mut self.provider_keys, &mut self.tracked_providers, key);
+                }
+                Ok(())
+            }
+            Err(kad::store::Error::MaxProvidedKeys) if local => {
+                while self.evict_provider_key() {
+                    if self.inner.add_provider(record.clone()).is_ok() {
+                        self.tracked_providers.remove(&key);
+                        return Ok(());
+                    }
+                }
+                self.inner.add_provider(record)
+            }
+            Err(kad::store::Error::MaxProvidedKeys) => {
+                if self.evict_provider_key() {
+                    let _ = self.inner.add_provider(record);
+                }
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn providers(&self, key: &kad::RecordKey) -> Vec<kad::ProviderRecord> {
+        self.inner.providers(key)
+    }
+
+    fn provided(&self) -> Self::ProvidedIter<'_> {
+        self.inner.provided()
+    }
+
+    fn remove_provider(&mut self, key: &kad::RecordKey, provider: &PeerId) {
+        self.inner.remove_provider(key, provider);
+        if self.inner.providers(key).is_empty() {
+            self.tracked_providers.remove(key);
+        }
     }
 }
 
@@ -744,6 +975,68 @@ fn peer_counts(swarm: &mut Swarm<Behaviour>) -> (usize, usize) {
     (peers, routing)
 }
 
+/// Established connections per peer, tracked so surplus connections can be
+/// trimmed before the swarm hits [`MAX_ESTABLISHED_CONNECTIONS`].
+#[derive(Default)]
+struct Connections {
+    peers: HashMap<PeerId, PeerConnection>,
+}
+
+struct PeerConnection {
+    /// Established connections to this peer.
+    count: u32,
+    /// When the first of the current connections was established.
+    since: Instant,
+}
+
+impl Connections {
+    fn established(&mut self, peer: PeerId, num_established: u32, now: Instant) {
+        let connection = self.peers.entry(peer).or_insert(PeerConnection {
+            count: 0,
+            since: now,
+        });
+        connection.count = num_established;
+    }
+
+    fn closed(&mut self, peer: PeerId, remaining: u32) {
+        if remaining == 0 {
+            self.peers.remove(&peer);
+        } else if let Some(connection) = self.peers.get_mut(&peer) {
+            connection.count = remaining;
+        }
+    }
+
+    fn total(&self) -> u32 {
+        self.peers.values().fold(0u32, |total, connection| {
+            total.saturating_add(connection.count)
+        })
+    }
+
+    /// Peers that may be disconnected, oldest first, with their connection
+    /// counts. Peers for which `keep` returns true, and connections younger
+    /// than `grace`, are never offered.
+    fn prune_candidates(
+        &self,
+        keep: impl Fn(&PeerId) -> bool,
+        now: Instant,
+        grace: Duration,
+    ) -> Vec<(PeerId, u32)> {
+        let mut candidates: Vec<(PeerId, u32, Instant)> = self
+            .peers
+            .iter()
+            .filter(|(peer, connection)| {
+                !keep(peer) && now.saturating_duration_since(connection.since) >= grace
+            })
+            .map(|(peer, connection)| (*peer, connection.count, connection.since))
+            .collect();
+        candidates.sort_by_key(|(_, _, since)| *since);
+        candidates
+            .into_iter()
+            .map(|(peer, count, _)| (peer, count))
+            .collect()
+    }
+}
+
 /// Mutable state of the swarm task: outstanding DHT queries and publications.
 #[derive(Default)]
 struct SwarmState {
@@ -753,7 +1046,12 @@ struct SwarmState {
     pending_provides: HashMap<Vec<u8>, PendingProvide>,
     deferred: Vec<Command>,
     local_peers: Arc<Mutex<Vec<PeerId>>>,
+    good_peers: Arc<Mutex<Vec<PeerId>>>,
     listen_addrs: Arc<Mutex<Vec<Multiaddr>>>,
+    bootstrap_peers: Vec<PeerId>,
+    wants: Arc<Wants>,
+    activity: Arc<Mutex<HashMap<PeerId, Instant>>>,
+    connections: Connections,
     dht_ready: bool,
     /// The local store, read to re-announce pinned roots once the node has a
     /// listen address to put in its provider records.
@@ -764,6 +1062,65 @@ struct SwarmState {
 }
 
 impl SwarmState {
+    /// Close the oldest surplus connections once the swarm approaches its hard
+    /// connection cap.
+    ///
+    /// The hard cap alone lets a DHT server filled by inbound peers refuse both
+    /// the runtime's own outbound queries and clients fetching its content.
+    /// Trimming to [`CONNECTION_LOW_WATER`] leaves headroom for both; bootstrap
+    /// peers, mDNS peers, known-good peers, peers with a pending want, any
+    /// peer with recent Bitswap activity and connections younger than
+    /// [`CONNECTION_GRACE`] are never trimmed.
+    fn trim_connections(&self, swarm: &mut Swarm<Behaviour>) {
+        let total = self.connections.total();
+        if total < CONNECTION_HIGH_WATER {
+            return;
+        }
+        let now = Instant::now();
+        let keep: HashSet<PeerId> = self
+            .bootstrap_peers
+            .iter()
+            .copied()
+            .chain(
+                self.local_peers
+                    .lock()
+                    .expect("local-peers lock poisoned")
+                    .iter()
+                    .copied(),
+            )
+            .chain(
+                self.good_peers
+                    .lock()
+                    .expect("good-peers lock poisoned")
+                    .iter()
+                    .copied(),
+            )
+            .collect();
+        let active: HashSet<PeerId> = self
+            .activity
+            .lock()
+            .expect("activity lock poisoned")
+            .iter()
+            .filter(|(_, seen)| now.saturating_duration_since(**seen) < CONNECTION_ACTIVE_WINDOW)
+            .map(|(peer, _)| *peer)
+            .collect();
+        let wants = Arc::clone(&self.wants);
+        let candidates = self.connections.prune_candidates(
+            |peer| keep.contains(peer) || active.contains(peer) || wants.has_waiter(*peer),
+            now,
+            CONNECTION_GRACE,
+        );
+        let mut excess = total - CONNECTION_LOW_WATER;
+        for (peer, connections) in candidates {
+            if excess == 0 {
+                break;
+            }
+            if swarm.disconnect_peer_id(peer).is_ok() {
+                excess = excess.saturating_sub(connections);
+            }
+        }
+    }
+
     /// Start publishing once the routing table is populated. Until then
     /// publications wait in `deferred`, because a record put sent while the
     /// bootstrap query is still running cannot reach a quorum.
@@ -987,13 +1344,26 @@ impl SwarmState {
             }
             SwarmEvent::ConnectionEstablished {
                 peer_id,
-                endpoint: ConnectedPoint::Dialer { address, .. },
+                endpoint,
+                num_established,
                 ..
             } => {
-                swarm
-                    .behaviour_mut()
-                    .kad
-                    .add_address(&peer_id, dialable_address(&address));
+                self.connections
+                    .established(peer_id, num_established.get(), Instant::now());
+                if let ConnectedPoint::Dialer { address, .. } = &endpoint {
+                    swarm
+                        .behaviour_mut()
+                        .kad
+                        .add_address(&peer_id, dialable_address(address));
+                }
+                self.trim_connections(swarm);
+            }
+            SwarmEvent::ConnectionClosed {
+                peer_id,
+                num_established,
+                ..
+            } => {
+                self.connections.closed(peer_id, num_established);
             }
             SwarmEvent::Behaviour(BehaviourEvent::Mdns(mdns::Event::Discovered(peers))) => {
                 let local_id = *swarm.local_peer_id();
@@ -1269,7 +1639,6 @@ async fn run_swarm(
     mut incoming: IncomingStreams,
     control: Control,
     store: Arc<BlockStore>,
-    wants: Arc<Wants>,
     mut state: SwarmState,
 ) {
     let serve_slots = Arc::new(Semaphore::new(MAX_INBOUND_SERVES));
@@ -1283,6 +1652,7 @@ async fn run_swarm(
             event = swarm.select_next_some() => state.on_event(event, &mut swarm),
             Some(command) = commands.recv() => state.on_command(command, &mut swarm),
             Some((peer, stream)) = incoming.next() => {
+                mark_activity(&state.activity, peer);
                 let Ok(slot) = Arc::clone(&serve_slots).try_acquire_owned() else {
                     debug!(
                         %peer,
@@ -1293,14 +1663,19 @@ async fn run_swarm(
                 };
                 let mut control = control.clone();
                 let store = Arc::clone(&store);
-                let wants = Arc::clone(&wants);
+                let wants = Arc::clone(&state.wants);
+                let activity = Arc::clone(&state.activity);
                 tokio::spawn(async move {
                     let _slot = slot;
-                    handle_inbound_stream(stream, peer, &mut control, &store, &wants).await;
+                    handle_inbound_stream(stream, peer, &mut control, &store, &wants, &activity)
+                        .await;
                 });
             }
             () = &mut ready_deadline, if !state.dht_ready => state.mark_dht_ready(&mut swarm),
-            _ = retry_tick.tick() => state.retry_due(&mut swarm),
+            _ = retry_tick.tick() => {
+                state.retry_due(&mut swarm);
+                state.trim_connections(&mut swarm);
+            }
         }
     }
 }
@@ -1368,6 +1743,15 @@ impl Wants {
                 inner.remove(key);
             }
         }
+    }
+
+    /// Whether this node currently has a pending want for `peer`.
+    fn has_waiter(&self, peer: PeerId) -> bool {
+        self.inner
+            .lock()
+            .expect("wants lock poisoned")
+            .values()
+            .any(|waiters| waiters.iter().any(|waiter| waiter.peer == peer))
     }
 
     /// Hand `data` to every waiter whose CID hashes to `data`. The hash check
@@ -1503,6 +1887,7 @@ async fn handle_inbound_stream(
     control: &mut Control,
     store: &BlockStore,
     wants: &Wants,
+    activity: &Mutex<HashMap<PeerId, Instant>>,
 ) {
     loop {
         let message = match read_frame(&mut stream).await {
@@ -1518,6 +1903,7 @@ async fn handle_inbound_stream(
                 return;
             }
         };
+        mark_activity(activity, peer);
         for block in message.payload {
             if let Some(data) = block.data {
                 deliver_block(peer, wants, &data);
@@ -1814,6 +2200,18 @@ mod tests {
         }
     }
 
+    fn test_peer(seed: u8) -> PeerId {
+        Keypair::ed25519_from_bytes([seed; 32])
+            .expect("test keypair")
+            .public()
+            .to_peer_id()
+    }
+
+    fn ago(now: Instant, secs: u64) -> Instant {
+        now.checked_sub(Duration::from_secs(secs))
+            .expect("instant in the past")
+    }
+
     #[test]
     fn put_retry_delay_doubles_and_caps_at_a_minute() {
         assert_eq!(put_retry_delay(1), Duration::from_secs(5));
@@ -1822,6 +2220,107 @@ mod tests {
         assert_eq!(put_retry_delay(4), Duration::from_secs(40));
         assert_eq!(put_retry_delay(5), DHT_PUBLISH_RETRY_MAX);
         assert_eq!(put_retry_delay(100), DHT_PUBLISH_RETRY_MAX);
+    }
+
+    #[test]
+    fn connections_track_established_and_closed() {
+        let first = test_peer(1);
+        let second = test_peer(2);
+        let now = Instant::now();
+        let mut connections = Connections::default();
+
+        connections.established(first, 1, now);
+        connections.established(first, 2, now + Duration::from_secs(1));
+        connections.established(second, 1, now + Duration::from_secs(2));
+        assert_eq!(connections.total(), 3);
+
+        connections.closed(first, 1);
+        assert_eq!(connections.total(), 2);
+        connections.closed(first, 0);
+        connections.closed(second, 0);
+        assert_eq!(connections.total(), 0);
+    }
+
+    #[test]
+    fn prune_candidates_are_oldest_first_and_skip_kept_peers() {
+        let oldest = test_peer(1);
+        let kept = test_peer(2);
+        let newest = test_peer(3);
+        let now = Instant::now();
+        let mut connections = Connections::default();
+
+        connections.established(newest, 1, ago(now, 2));
+        connections.established(oldest, 1, ago(now, 20));
+        connections.established(kept, 2, ago(now, 10));
+
+        let candidates = connections.prune_candidates(|peer| *peer == kept, now, Duration::ZERO);
+        assert_eq!(candidates, vec![(oldest, 1), (newest, 1)]);
+    }
+
+    #[test]
+    fn prune_candidates_skip_connections_within_grace() {
+        let old = test_peer(1);
+        let fresh = test_peer(2);
+        let now = Instant::now();
+        let mut connections = Connections::default();
+
+        connections.established(old, 1, ago(now, 20));
+        connections.established(fresh, 1, ago(now, 2));
+
+        let candidates = connections.prune_candidates(|_| false, now, CONNECTION_GRACE);
+        assert_eq!(candidates, vec![(old, 1)]);
+    }
+
+    #[test]
+    fn bounded_store_evicts_third_party_provider_records_and_keeps_local_ones() {
+        let local = test_peer(1);
+        let remote = test_peer(2);
+        let mut store = BoundedStore::with_max_keys(local, 2);
+        for key in [b"k1".as_slice(), b"k2".as_slice(), b"k3".as_slice()] {
+            store
+                .add_provider(kad::ProviderRecord::new(
+                    kad::RecordKey::new(&key),
+                    remote,
+                    Vec::new(),
+                ))
+                .expect("third-party provider record");
+        }
+        assert_eq!(store.providers(&kad::RecordKey::new(&b"k1")).len(), 0);
+        assert_eq!(store.providers(&kad::RecordKey::new(&b"k2")).len(), 1);
+        assert_eq!(store.providers(&kad::RecordKey::new(&b"k3")).len(), 1);
+
+        store
+            .add_provider(kad::ProviderRecord::new(
+                kad::RecordKey::new(&b"klocal"),
+                local,
+                Vec::new(),
+            ))
+            .expect("local provider record");
+        let local_providers = store.providers(&kad::RecordKey::new(&b"klocal"));
+        assert_eq!(local_providers.len(), 1);
+        assert_eq!(local_providers[0].provider, local);
+    }
+
+    #[test]
+    fn bounded_store_evicts_third_party_value_records_and_keeps_local_ones() {
+        let local = test_peer(1);
+        let remote = test_peer(2);
+        let mut store = BoundedStore::with_max_keys(local, 2);
+        let insert = |store: &mut BoundedStore, key: &[u8], publisher: PeerId| {
+            let mut record = Record::new(kad::RecordKey::new(&key), vec![1]);
+            record.publisher = Some(publisher);
+            store.put(record).expect("value record");
+        };
+        insert(&mut store, b"r1", remote);
+        insert(&mut store, b"r2", remote);
+        insert(&mut store, b"r3", remote);
+        assert!(store.get(&kad::RecordKey::new(&b"r1")).is_none());
+        assert!(store.get(&kad::RecordKey::new(&b"r2")).is_some());
+        assert!(store.get(&kad::RecordKey::new(&b"r3")).is_some());
+
+        insert(&mut store, b"rlocal", local);
+        assert!(store.get(&kad::RecordKey::new(&b"rlocal")).is_some());
+        assert!(store.get(&kad::RecordKey::new(&b"r2")).is_none());
     }
 
     #[test]
