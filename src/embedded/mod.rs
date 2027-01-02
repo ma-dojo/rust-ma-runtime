@@ -108,6 +108,16 @@ impl EmbeddedNode {
         self.store.cat(&parsed)
     }
 
+    /// Raw block bytes for `cid` regardless of codec (Kubo's `block/get`).
+    /// Returns `Ok(None)` when the block is not in the local store.
+    pub fn block_bytes(&self, cid: &str) -> Result<Option<Vec<u8>>> {
+        let parsed = Cid::try_from(cid).with_context(|| format!("invalid CID {cid:?}"))?;
+        if !self.store.has_block(&parsed) {
+            return Ok(None);
+        }
+        Ok(Some(self.store.get_block(&parsed)?))
+    }
+
     pub fn pin_add(&self, cid: &str) -> Result<()> {
         self.store.pin_add(cid)
     }

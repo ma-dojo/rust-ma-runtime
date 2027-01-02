@@ -35,6 +35,15 @@ pub fn is_embedded() -> bool {
     EMBEDDED.get().is_some()
 }
 
+/// Short name of the active content backend for startup logs and status.
+pub fn backend_name() -> &'static str {
+    if is_embedded() {
+        "embedded"
+    } else {
+        "kubo"
+    }
+}
+
 /// Install the process-wide embedded node. Only callable once.
 pub fn install_embedded(node: Arc<EmbeddedNode>) -> Result<()> {
     EMBEDDED
@@ -53,7 +62,7 @@ pub fn install_backend_from_config(config: &Config) -> Result<()> {
         .and_then(serde_yaml::Value::as_str)
         .unwrap_or("embedded");
     if backend.eq_ignore_ascii_case("kubo") {
-        tracing::info!("content backend: kubo ({})", config.kubo_rpc_url);
+        tracing::debug!("content backend: kubo ({})", config.kubo_rpc_url);
         return Ok(());
     }
     if !backend.eq_ignore_ascii_case("embedded") {
@@ -65,7 +74,7 @@ pub fn install_backend_from_config(config: &Config) -> Result<()> {
         EmbeddedNode::open_with_limits(&dir, limits)
             .with_context(|| format!("opening embedded content node at {}", dir.display()))?,
     );
-    tracing::info!(
+    tracing::debug!(
         dir = %node.root().display(),
         dht_server = node.limits().dht_server,
         max_store_bytes = node.limits().max_store_bytes,
@@ -176,6 +185,51 @@ pub async fn ipfs_add_bytes_unpinned(kubo_url: &str, data: Vec<u8>) -> Result<St
         Some(node) => node.add_bytes(&data, false),
         None => crate::kubo::ipfs_add_bytes_unpinned(kubo_url, data).await,
     }
+}
+
+/// Fetch `UnixFS`/raw content bytes for an `/ipfs/<cid>` or `/ipns/<name>`
+/// path. Returns `Ok(None)` when the path cannot be resolved or holds no
+/// readable content.
+pub async fn cat_ipfs_path(kubo_url: &str, ipfs_path: &str) -> Result<Option<Vec<u8>>> {
+    if let Some(node) = embedded() {
+        let Ok(cid) = node.resolve_path(ipfs_path) else {
+            return Ok(None);
+        };
+        return Ok(node.cat_bytes(&cid).ok());
+    }
+    let base = kubo_url.trim_end_matches('/');
+    let response = client()
+        .post(format!("{base}/api/v0/cat"))
+        .query(&[("arg", ipfs_path)])
+        .send()
+        .await?;
+    if !response.status().is_success() {
+        return Ok(None);
+    }
+    let bytes = response.bytes().await?;
+    Ok(Some(bytes.to_vec()))
+}
+
+/// Fetch the raw block bytes for an `/ipfs/<cid>` or `/ipns/<name>` path.
+/// Returns `Ok(None)` when the path does not resolve or the block is missing.
+pub async fn block_get_ipld_path(kubo_url: &str, ipfs_path: &str) -> Result<Option<Vec<u8>>> {
+    let Ok(cid) = dag_resolve(kubo_url, ipfs_path).await else {
+        return Ok(None);
+    };
+    if let Some(node) = embedded() {
+        return node.block_bytes(&cid);
+    }
+    let base = kubo_url.trim_end_matches('/');
+    let response = client()
+        .post(format!("{base}/api/v0/block/get"))
+        .query(&[("arg", cid.as_str())])
+        .send()
+        .await?;
+    if !response.status().is_success() {
+        return Ok(None);
+    }
+    let bytes = response.bytes().await?;
+    Ok(Some(bytes.to_vec()))
 }
 
 /// Remote pinning services are a Kubo feature; the embedded node pins locally

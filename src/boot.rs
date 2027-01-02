@@ -1340,7 +1340,7 @@ impl Boot {
         info!(
             did = %self.our_did.as_deref().unwrap_or_default(),
             endpoint_id = %endpoint.id(),
-            kubo_rpc_url = %self.config.kubo_rpc_url,
+            content_backend = crate::content::backend_name(),
             status_bind = %self.status_bind,
             "{}", i18n::t("started")
         );

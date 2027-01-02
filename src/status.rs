@@ -426,7 +426,7 @@ async fn handle_ipld_path(
         format!("/ipfs/{path}")
     };
     let kubo_rpc_url = state.stats.read().await.kubo_rpc_url.clone();
-    match kubo_block_get_ipld_path(&kubo_rpc_url, &ipfs_path).await {
+    match crate::content::block_get_ipld_path(&kubo_rpc_url, &ipfs_path).await {
         Ok(Some(bytes)) => (
             StatusCode::OK,
             [
@@ -438,7 +438,7 @@ async fn handle_ipld_path(
             .into_response(),
         Ok(None) => text_response(StatusCode::NOT_FOUND, "IPLD path not found"),
         Err(e) => {
-            warn!(path = %ipfs_path, error = %e, "failed to relay IPLD block from Kubo");
+            warn!(path = %ipfs_path, error = %e, "failed to relay IPLD block from the content backend");
             text_response(StatusCode::BAD_GATEWAY, "failed to fetch IPLD block")
         }
     }
@@ -467,10 +467,10 @@ async fn handle_gateway_path(
             .into_response(),
         Ok(None) => text_response(StatusCode::NOT_FOUND, "gateway path not found"),
         Err(e) => {
-            warn!(namespace, path = %path, error = %e, "failed to relay gateway asset from Kubo");
+            warn!(namespace, path = %path, error = %e, "failed to relay gateway asset from the content backend");
             text_response(
                 StatusCode::BAD_GATEWAY,
-                "failed to fetch gateway asset from Kubo",
+                "failed to fetch gateway asset from the content backend",
             )
         }
     }
@@ -495,7 +495,7 @@ async fn serve_operator_path(state: StatusState, path: &str) -> axum::response::
     };
 
     let ipfs_path = operator_asset_path(&operator_source, path);
-    match kubo_cat_ipfs_path(&kubo_rpc_url, &ipfs_path).await {
+    match crate::content::cat_ipfs_path(&kubo_rpc_url, &ipfs_path).await {
         Ok(Some(bytes)) => (
             StatusCode::OK,
             [
@@ -528,45 +528,11 @@ async fn kubo_gateway_bytes(kubo_url: &str, ipfs_path: &str) -> anyhow::Result<O
         .strip_prefix("/ipfs/")
         .or_else(|| ipfs_path.strip_prefix("/ipns/"))
         .is_some_and(|rest| rest.contains('/'));
-    let cat = kubo_cat_ipfs_path(kubo_url, ipfs_path).await;
+    let cat = crate::content::cat_ipfs_path(kubo_url, ipfs_path).await;
     if cat.as_ref().is_ok_and(Option::is_some) || has_subpath {
         return cat;
     }
-    kubo_block_get_ipld_path(kubo_url, ipfs_path).await
-}
-
-async fn kubo_cat_ipfs_path(kubo_url: &str, ipfs_path: &str) -> anyhow::Result<Option<Vec<u8>>> {
-    let base = kubo_url.trim_end_matches('/');
-    let response = crate::content::client()
-        .post(format!("{base}/api/v0/cat"))
-        .query(&[("arg", ipfs_path)])
-        .send()
-        .await?;
-    if !response.status().is_success() {
-        return Ok(None);
-    }
-    let bytes = response.bytes().await?;
-    Ok(Some(bytes.to_vec()))
-}
-
-async fn kubo_block_get_ipld_path(
-    kubo_url: &str,
-    ipfs_path: &str,
-) -> anyhow::Result<Option<Vec<u8>>> {
-    let Ok(cid) = crate::content::dag_resolve(kubo_url, ipfs_path).await else {
-        return Ok(None);
-    };
-    let base = kubo_url.trim_end_matches('/');
-    let response = crate::content::client()
-        .post(format!("{base}/api/v0/block/get"))
-        .query(&[("arg", cid.as_str())])
-        .send()
-        .await?;
-    if !response.status().is_success() {
-        return Ok(None);
-    }
-    let bytes = response.bytes().await?;
-    Ok(Some(bytes.to_vec()))
+    crate::content::block_get_ipld_path(kubo_url, ipfs_path).await
 }
 
 fn text_response(status: StatusCode, body: &str) -> axum::response::Response {
@@ -836,9 +802,8 @@ pub async fn bootstrap_minimal_manifest(
 #[cfg(test)]
 mod tests {
     use super::{
-        default_config_string, kubo_block_get_ipld_path, kubo_gateway_bytes,
-        normalize_operator_source, operator_asset_path, operator_source_trust_notice,
-        OPERATOR_CONFIG_KEY,
+        default_config_string, kubo_gateway_bytes, normalize_operator_source, operator_asset_path,
+        operator_source_trust_notice, OPERATOR_CONFIG_KEY,
     };
     use crate::crud::config::DEFAULT_OPERATOR_SOURCE;
 
@@ -901,7 +866,7 @@ mod tests {
         let cid = kubo.add_bytes(bytes.clone()).await;
         let path = format!("/ipfs/{cid}");
 
-        let fetched = kubo_block_get_ipld_path(kubo.url(), &path)
+        let fetched = crate::content::block_get_ipld_path(kubo.url(), &path)
             .await
             .expect("block get should succeed")
             .expect("block should exist");
