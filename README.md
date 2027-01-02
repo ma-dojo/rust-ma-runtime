@@ -295,7 +295,9 @@ pin_remote_api_secret: ...
 `pin_remote_name` and `pin_overwrite` keep their meaning. The embedded node
 serves only locally pinned content over Bitswap, so the pinning service must
 be able to dial it: set `embedded_swarm_port` to a reachable port (not `0`),
-otherwise the service can accept the pin but never fetch the blocks.
+otherwise the service can accept the pin but never fetch the blocks. See
+[Remote pinning](REFERENCE.md#remote-pinning) for the full key table, which
+CIDs are pinned and the reconcile policy.
 
 Every managed pin name carries today's UTC date, giving one backup per day.
 Within a day, republication overwrites that same name, so there is exactly one

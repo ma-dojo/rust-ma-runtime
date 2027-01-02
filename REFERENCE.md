@@ -1016,6 +1016,12 @@ over the n0 relays. A relay that answers but rate-limits the endpoint is not
 treated as failed: iroh logs the throttling notice and keeps using that relay
 until it stops working.
 
+Remote pinning is startup-only as well: `pin_remote`, `pin_remote_service`,
+`pin_remote_name`, `pin_overwrite`, and — for the `embedded` backend —
+`pin_remote_api_url` and `pin_remote_api_secret`. See
+[Remote pinning](#remote-pinning) for their semantics and which backend uses
+which key.
+
 ### Manifest config keys
 
 Stored in the IPFS DAG (`manifest.config`), not in `config.yaml`. These
@@ -1040,6 +1046,96 @@ Runtime-owned IPNS keys use deterministic Kubo aliases with the local runtime
 slug so multiple local runtimes can share one Kubo daemon. The runtime DID
 document uses `ma-runtime-<slug>-<hash>`; the internal `runtime_ipns` manifest
 root uses `ma-runtime-<slug>-runtime-<hash>`.
+
+---
+
+## Remote pinning
+
+Optional replication of runtime-owned CIDs to a remote pinning service, off by
+default (`pin_remote: false`). A failed mirror never fails the publish that
+triggered it: failures are logged as warnings and retried on the next
+publication.
+
+### Backends
+
+| `ipfs_backend` | Service | Configuration |
+|----------------|---------|---------------|
+| `kubo` | A pinning service registered in Kubo | `pin_remote_service` names the Kubo-registered service; Kubo holds the API endpoint and key. |
+| `embedded` | The IPFS Pinning Service API (PSA, <https://ipfs.github.io/pinning-services-api-spec/>), called directly by the runtime | `pin_remote_api_url` and `pin_remote_api_secret` in `config.extra`. |
+
+The shared implementation is `src/pinning.rs`; one reconcile policy runs over
+either transport. The PSA endpoints are `GET /pins` (paged with `before`),
+`POST /pins` and `DELETE /pins/{requestid}`, authenticated with
+`Authorization: Bearer <token>`. Listing requests every status (`queued`,
+`pinning`, `pinned`, `failed`), because the spec returns only `pinned` when no
+status filter is given. The Docker entrypoint variables
+`MA_PIN_REMOTE_API_URL` and `MA_PIN_REMOTE_API_SECRET` only register the
+service with Kubo for the `kubo` backend; the `embedded` backend reads the two
+`config.extra` keys instead.
+
+### Configuration keys
+
+All six keys are startup-only YAML settings. None is in the CRUD config
+surface, so `pin_remote_api_secret` can be neither read nor overwritten via
+`/config/<key>`.
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `pin_remote` | bool | `false` | Enable remote pinning. |
+| `pin_remote_service` | string | — | Kubo-registered pinning service name. Required with `pin_remote: true` on the `kubo` backend; ignored by the `embedded` backend. |
+| `pin_remote_name` | string | `ma-runtime-<slug>-root` | Base for the managed pin names; the UTC date suffix (`-YYYY-MM-DD`) is always appended. |
+| `pin_overwrite` | bool | `true` | Remove older records belonging to the same managed name once the fresh pin is confirmed. |
+| `pin_remote_api_url` | string | — | Pinning Service API endpoint for the `embedded` backend, e.g. `https://api.pinata.cloud/psa`. |
+| `pin_remote_api_secret` | string | — | Bearer token for `pin_remote_api_url` (`embedded` backend only). |
+
+If `pin_remote: true` is set without the required key for the active backend
+(`pin_remote_service` for `kubo`, `pin_remote_api_url` plus
+`pin_remote_api_secret` for `embedded`), the runtime logs
+`bootstrap-remote-root-pin-misconfigured` and skips remote pinning.
+
+### What is remote-pinned
+
+| Managed content | Default pin name |
+|-----------------|------------------|
+| Runtime root manifest (the current head) | `ma-runtime-<slug>-root-YYYY-MM-DD` |
+| The runtime's own DID document | `ma-runtime-<slug>-did-YYYY-MM-DD` |
+| Owner DID document published through `/ma/ipfs/0.0.1` by a current `/grp/owners` member | `ma-agent-<first-16-hex-of-blake3(owner-IPNS)>-YYYY-MM-DD` |
+
+The root manifest pin follows the current head and is reconciled on every
+periodic publication tick and after bootstrap. The runtime DID pin is kept
+separate so republishing a DID document never evicts the root pin. With
+`pin_remote_name: my-pins`, the first two names become `my-pins-YYYY-MM-DD`
+and `my-pins-did-YYYY-MM-DD`; owner DID pins always keep their digest-derived
+name plus the date. Non-owner DID documents and generic IPFS store requests
+are not directly remote-pinned.
+
+### Reconcile policy
+
+- The pin is only added when the managed name does not already hold that CID,
+  so restarts and republications do not issue duplicate add requests. A
+  service that answers "already pinned" is treated as success.
+- Nothing is removed until the fresh CID is confirmed by re-listing the
+  service (up to two more lists, one second apart). If the add was accepted
+  but the record never surfaces, any existing record that already holds the
+  fresh CID is kept and stale cleanup is retried on the next publication.
+- Within a day, each publication replaces that same dated name, so there is
+  exactly one record per managed name; previous days' dated names are left
+  alone as backups.
+- Removal is scoped to the managed name's records: the managed name itself,
+  ma-core's in-flight `<name>~new` name, and undated names written by earlier
+  builds (e.g. `ma-runtime-sky-root`). A sibling managed pin that happens to
+  hold the same CID (root, DID, owner document) is preserved.
+- The reconcile runs inline rather than as a detached job, so a runtime
+  restart cannot strand one extra pin per start. On the PSA transport, a
+  record is removed by its `requestid`; a record the service no longer knows
+  (HTTP 404) counts as already removed.
+
+### Embedded backend requirement
+
+The embedded node serves only locally pinned content over Bitswap and
+announces pinned roots as DHT provider records, so the pinning service must
+be able to fetch the DAG from the runtime: set `embedded_swarm_port` to a real
+listening port (not `0`).
 
 ---
 
@@ -1109,22 +1205,10 @@ the filename stem and the entry in `BUNDLED_LANGS`.
   CID to the newly published CID, but pin cleanup failures do not fail the
   publish. When remote pinning is configured, documents published by a current
   `/grp/owners` member are also mirrored to the configured remote pinning
-  service — a service registered in Kubo for the `kubo` backend, or the IPFS
-  Pinning Service API endpoint from `pin_remote_api_url` /
-  `pin_remote_api_secret` for the `embedded` backend. Their pin name is
-  `ma-agent-<first-16-hex-of-blake3(owner-IPNS)>-YYYY-MM-DD`, the same short
-  identity digest used for the agent's Kubo IPNS key alias. Managed names carry
-  the UTC date, giving one backup per day; within a day each republish replaces
-  the earlier pin under that same name instead of accumulating duplicates.
-  Previous days' names are left alone as backups. Replacement is awaited: after
-  confirming the fresh pin is visible the runtime removes every other record
-  belonging to that managed name (the old CID and the `<name>~new` form).
-  Nothing is removed until the fresh pin is listed; an add that has not surfaced
-  yet leaves the previous pin in place and cleanup retries on the next
-  publication. Removal is name-scoped, so a sibling managed pin (root, DID,
-  owner document) that happens to hold the same CID is preserved. Remote pin
-  failures and old-pin cleanup failures do not fail the publish. Non-owner DID
-  documents and generic IPFS store requests are not directly remote-pinned.
+  service; remote pin and old-pin cleanup failures never fail the publish, and
+  non-owner DID documents and generic IPFS store requests are not directly
+  remote-pinned. Pin names, daily retention and the reconcile policy are
+  described under [Remote pinning](#remote-pinning).
 - **Replay protection** via a 120-second sliding window on `/ma/ipfs/0.0.1`.
 - **Input validation** via `validate_ipfs_publish_request` (ma-core): checks
   content-type, DID document proof, sender identity match.
