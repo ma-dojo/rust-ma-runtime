@@ -1,3 +1,11 @@
+ma-runtime (0.8.3-dev) unstable; urgency=medium
+
+  * Document the IPFS content backend in REFERENCE.md: each subsystem mapped
+    to the upstream IPFS, IPLD and libp2p specification it implements, the
+    deliberate non-goals, and a verification checklist
+
+ -- Lars Bahner <bahner@debian.org>  Sat, 02 Jan 2027 11:17:32 +0100
+
 ma-runtime (0.8.2) unstable; urgency=medium
 
   * Terminate ma.yaml with a newline when it is written
