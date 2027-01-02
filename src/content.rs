@@ -151,11 +151,11 @@ fn limits_from_config(config: &Config) -> Limits {
 
 /// Directory for the embedded node's blocks, pins and IPNS records.
 ///
-/// Explicit `embedded_data_dir` wins; otherwise the node lives next to the log
-/// file when its directory is known (so it follows ma-core's XDG resolution),
-/// then `$XDG_DATA_HOME/ma/ipfs`, then `$HOME/.local/share/ma/ipfs`. All
-/// runtimes on a machine share one content-addressed store, like a single Kubo
-/// repo.
+/// Explicit `embedded_data_dir` wins; otherwise `$XDG_DATA_HOME/ma/ipfs`, then
+/// `$HOME/.local/share/ma/ipfs`. The log directory is never consulted: where a
+/// runtime writes its log must not move its content store. All runtimes on a
+/// machine share one content-addressed store, like a single Kubo repo; the
+/// package sets `XDG_DATA_HOME=/var/lib`, giving `/var/lib/ma/ipfs`.
 fn embedded_data_dir(config: &Config) -> Result<PathBuf> {
     if let Some(path) = config
         .extra
@@ -163,9 +163,6 @@ fn embedded_data_dir(config: &Config) -> Result<PathBuf> {
         .and_then(serde_yaml::Value::as_str)
     {
         return Ok(PathBuf::from(path));
-    }
-    if let Some(parent) = config.log_file.as_ref().and_then(|path| path.parent()) {
-        return Ok(parent.join("ipfs"));
     }
     if let Some(data_home) = std::env::var_os("XDG_DATA_HOME") {
         return Ok(PathBuf::from(data_home).join("ma").join("ipfs"));
