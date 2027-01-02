@@ -16,8 +16,12 @@
 //! other nodes for records and providers, but does not accept inbound DHT
 //! queries or store third-party records. `ipfs_dht_mode: server` opts in
 //! to answering DHT queries. Local peers on the same network are also found
-//! with mDNS and dialled directly; without that, peers behind NAT are only
-//! reachable when a circuit relay or a public address makes them dialable.
+//! with mDNS and dialled directly. A node behind NAT has no address any peer
+//! can dial, so it reserves a slot on a circuit relay server it learns about
+//! through the DHT and announces the resulting `/p2p-circuit` address, the way
+//! Kubo's auto-relay does: no port forwarding is needed for a remote peer or a
+//! pinning service to reach it. Once a relayed connection is up, `DCUtR` tries to
+//! upgrade it to a direct one.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::num::NonZeroUsize;
@@ -27,6 +31,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
 use cid::multihash::Multihash;
 use cid::Cid;
+use libp2p::core::transport::ListenerId;
 use libp2p::core::ConnectedPoint;
 use libp2p::futures::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use libp2p::futures::StreamExt;
@@ -38,7 +43,7 @@ use libp2p::mdns;
 use libp2p::multiaddr::Protocol;
 use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
 use libp2p::swarm::{NetworkBehaviour, SwarmEvent};
-use libp2p::{Multiaddr, PeerId, StreamProtocol, Swarm, SwarmBuilder};
+use libp2p::{dcutr, relay, Multiaddr, PeerId, StreamProtocol, Swarm, SwarmBuilder};
 use libp2p_stream::{Control, IncomingStreams};
 use prost::Message as _;
 use sha2::{Digest, Sha256};
@@ -139,6 +144,26 @@ const DHT_PUBLISH_RETRY_MAX: Duration = Duration::from_secs(60);
 /// Wait at most this long for the first DHT bootstrap before publishing anyway.
 const DHT_READY_WAIT: Duration = Duration::from_secs(15);
 
+/// The circuit relay v2 hop protocol a relay server advertises in identify.
+const RELAY_HOP_PROTOCOL: StreamProtocol = StreamProtocol::new("/libp2p/circuit/relay/0.2.0/hop");
+
+/// How long a relay candidate gets to accept a reservation request before the
+/// next candidate is tried.
+const RELAY_RESERVATION_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Delay before searching the DHT again after a failed reservation.
+const RELAY_RETRY_DELAY: Duration = Duration::from_secs(15);
+
+/// Interval between relay candidate searches while no reservation is held.
+const RELAY_SEARCH_INTERVAL: Duration = Duration::from_secs(60);
+
+/// DHT peers dialled per relay candidate search, so identify tells us whether
+/// they serve circuit relay reservations.
+const RELAY_CANDIDATE_DIALS: usize = 8;
+
+/// Relay servers remembered as candidates.
+const RELAY_CANDIDATES: usize = 64;
+
 /// Configuration for the embedded libp2p peer.
 #[derive(Clone, Debug)]
 pub struct NetworkConfig {
@@ -151,8 +176,9 @@ pub struct NetworkConfig {
     pub listen_port: u16,
     /// Answer inbound DHT queries and store third-party records.
     pub dht_server: bool,
-    /// External multiaddrs announced to IPFS peers in addition to the local
-    /// interface addresses, e.g. the dialable public address behind NAT.
+    /// External multiaddrs announced to IPFS peers instead of the interface
+    /// addresses, e.g. the dialable public address behind NAT. A node without
+    /// one reserves a circuit relay slot instead.
     pub announce: Vec<String>,
 }
 
@@ -598,6 +624,7 @@ fn build_swarm(config: &NetworkConfig) -> Result<SwarmParts> {
                 kad,
                 mdns,
                 relay,
+                dcutr: dcutr::Behaviour::new(peer_id),
                 streams: libp2p_stream::Behaviour::new(),
                 limits: libp2p::connection_limits::Behaviour::new(limits),
             })
@@ -707,20 +734,87 @@ fn is_loopback(address: &Multiaddr) -> bool {
     })
 }
 
+/// Whether `address` traverses a circuit relay.
+fn is_relayed(address: &Multiaddr) -> bool {
+    address
+        .iter()
+        .any(|protocol| matches!(protocol, Protocol::P2pCircuit))
+}
+
+/// Whether `ip` is routable from another network: private, loopback,
+/// link-local, unspecified and carrier-grade NAT addresses only work on the
+/// local network.
+const fn is_public_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(ip) => {
+            let octets = ip.octets();
+            // 100.64.0.0/10 is carrier-grade NAT, which is no more dialable
+            // than RFC 1918 space.
+            let shared = octets[0] == 100 && (octets[1] & 0xc0) == 64;
+            !(ip.is_private()
+                || ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || ip.is_broadcast()
+                || ip.is_multicast()
+                || shared)
+        }
+        std::net::IpAddr::V6(ip) => {
+            let segments = ip.segments();
+            !(ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                // fc00::/7 unique local and fe80::/10 link-local addresses.
+                || (segments[0] & 0xfe00) == 0xfc00
+                || (segments[0] & 0xffc0) == 0xfe80)
+        }
+    }
+}
+
+/// Whether a peer on another network can dial `address`.
+///
+/// A public IP, a DNS name or a `/p2p-circuit` relay address is dialable
+/// anywhere; a private, loopback or link-local address is not. Announcing the
+/// latter in a provider record hands out an address no remote peer can use.
+fn is_dialable_external(address: &Multiaddr) -> bool {
+    if is_relayed(address) {
+        return true;
+    }
+    address.iter().any(|protocol| match protocol {
+        Protocol::Ip4(ip) => is_public_ip(std::net::IpAddr::V4(ip)),
+        Protocol::Ip6(ip) => is_public_ip(std::net::IpAddr::V6(ip)),
+        Protocol::Dns(_) | Protocol::Dns4(_) | Protocol::Dns6(_) | Protocol::Dnsaddr(_) => true,
+        _ => false,
+    })
+}
+
+/// A relay server's dialable TCP address from its identify info, or `None`
+/// when the peer advertises only addresses we cannot dial.
+fn relay_candidate_address(info: &identify::Info) -> Option<Multiaddr> {
+    info.listen_addrs
+        .iter()
+        .filter(|address| !is_relayed(address))
+        .filter(|address| address.iter().any(|p| matches!(p, Protocol::Tcp(_))))
+        .filter(|address| is_dialable_external(address))
+        .map(dialable_address)
+        .next()
+}
+
 mod behaviour {
     // The derive expands `libp2p_stream`'s eventless handler call into
     // unreachable code; the generated `on_connection_handler_event` is never
     // reached for that behaviour, so silence the lint for this module.
     #![allow(unreachable_code)]
 
-    use super::{identify, kad, mdns, BoundedStore, NetworkBehaviour};
+    use super::{dcutr, identify, kad, mdns, relay, BoundedStore, NetworkBehaviour};
 
     #[derive(NetworkBehaviour)]
     pub struct Behaviour {
         pub identify: identify::Behaviour,
         pub kad: kad::Behaviour<BoundedStore>,
         pub mdns: mdns::tokio::Behaviour,
-        pub relay: libp2p::relay::client::Behaviour,
+        pub relay: relay::client::Behaviour,
+        pub dcutr: dcutr::Behaviour,
         pub streams: libp2p_stream::Behaviour,
         pub limits: libp2p::connection_limits::Behaviour,
     }
@@ -1037,6 +1131,50 @@ impl Connections {
     }
 }
 
+/// Automatic circuit relay reservation for a node with no dialable address.
+///
+/// A node behind NAT has no address a peer can dial, so provider records
+/// carry nothing a remote peer or a pinning service can reach. Kubo's
+/// auto-relay solves this by finding relay servers through the DHT, reserving
+/// a slot on one and announcing the resulting `/p2p-circuit` address; this is
+/// the same loop, driven by the peers identify tells us serve relay
+/// reservations.
+#[derive(Default)]
+struct RelayState {
+    /// Relay servers that advertised the hop protocol, in discovery order.
+    candidates: Vec<RelayCandidate>,
+    /// Candidates that refused a reservation or never answered.
+    rejected: HashSet<PeerId>,
+    /// The reservation being requested or held.
+    reservation: Option<RelayReservation>,
+    /// When the next candidate search may start.
+    next_search: Option<tokio::time::Instant>,
+    /// The closest-peer lookup currently in flight.
+    search: Option<kad::QueryId>,
+}
+
+struct RelayCandidate {
+    peer: PeerId,
+    address: Multiaddr,
+}
+
+struct RelayReservation {
+    listener: ListenerId,
+    relay: PeerId,
+    confirmed: bool,
+    since: Instant,
+}
+
+impl RelayState {
+    /// The first candidate not tried yet, in discovery order.
+    fn next_candidate(&self) -> Option<(PeerId, Multiaddr)> {
+        self.candidates
+            .iter()
+            .find(|candidate| !self.rejected.contains(&candidate.peer))
+            .map(|candidate| (candidate.peer, candidate.address.clone()))
+    }
+}
+
 /// Mutable state of the swarm task: outstanding DHT queries and publications.
 #[derive(Default)]
 struct SwarmState {
@@ -1054,11 +1192,14 @@ struct SwarmState {
     connections: Connections,
     dht_ready: bool,
     /// The local store, read to re-announce pinned roots once the node has a
-    /// listen address to put in its provider records.
+    /// dialable address to put in its provider records.
     store: Option<Arc<BlockStore>>,
-    /// Whether the pinned roots have been re-announced since a listen address
-    /// became available.
-    pinned_roots_announced: bool,
+    /// Dialable external addresses the pinned roots were last announced for.
+    /// A relayed address is replaced when the reservation moves to another
+    /// relay, which warrants a fresh announcement.
+    announced_roots: Vec<Multiaddr>,
+    /// Circuit relay reservation state.
+    relay: RelayState,
 }
 
 impl SwarmState {
@@ -1132,6 +1273,9 @@ impl SwarmState {
         for command in std::mem::take(&mut self.deferred) {
             self.on_command(command, swarm);
         }
+        // A node without a dialable address of its own needs a relay before its
+        // provider records can carry anything a remote peer can reach.
+        self.search_relay(swarm);
     }
 
     fn on_command(&mut self, command: Command, swarm: &mut Swarm<Behaviour>) {
@@ -1292,20 +1436,29 @@ impl SwarmState {
         }
     }
 
-    /// Re-announce every pinned root now that the node has a dialable address.
+    /// Re-announce every pinned root now that the node has a dialable address
+    /// for its provider records.
     ///
-    /// Provider announcements issued before the listener is up (at startup, or
-    /// with `ipfs_swarm_port: 0`) carry no addresses: peers record the provider
-    /// but cannot dial it. One re-announcement on the first listen address
-    /// replaces those records with ones that carry the address.
+    /// Provider announcements issued before a dialable address is known carry
+    /// none: peers record the provider but cannot dial it. Announcing again
+    /// once a public or relayed external address is confirmed replaces those
+    /// records with ones that carry the address. Each dialable address triggers
+    /// one announcement; a relayed address that expired and returned is a new
+    /// address.
     fn announce_pinned_roots(&mut self, swarm: &mut Swarm<Behaviour>) {
-        if self.pinned_roots_announced {
-            return;
-        }
         let Some(store) = self.store.clone() else {
             return;
         };
-        self.pinned_roots_announced = true;
+        let mut fresh: Vec<Multiaddr> = Vec::new();
+        for address in swarm.external_addresses() {
+            if is_dialable_external(address) && !self.announced_roots.contains(address) {
+                fresh.push(address.clone());
+            }
+        }
+        if fresh.is_empty() {
+            return;
+        }
+        self.announced_roots.extend(fresh);
         for root in store.pinned_roots() {
             let Ok(cid) = root.parse::<Cid>() else {
                 continue;
@@ -1317,6 +1470,174 @@ impl SwarmState {
                 swarm,
             );
         }
+    }
+
+    /// Whether `swarm` has an address a peer on another network can dial.
+    /// Without one the node needs a circuit relay reservation.
+    fn has_dialable_address(swarm: &Swarm<Behaviour>) -> bool {
+        swarm.external_addresses().any(is_dialable_external)
+    }
+
+    /// Ask a relay server for a reservation, if the node needs one and has an
+    /// untried candidate.
+    fn reserve_relay(&mut self, swarm: &mut Swarm<Behaviour>) {
+        if self.relay.reservation.is_some() || Self::has_dialable_address(swarm) {
+            return;
+        }
+        let Some((relay, address)) = self.relay.next_candidate() else {
+            return;
+        };
+        let listen = address
+            .clone()
+            .with(Protocol::P2p(relay))
+            .with(Protocol::P2pCircuit);
+        match swarm.listen_on(listen) {
+            Ok(listener) => {
+                debug!(
+                    %relay,
+                    %address,
+                    "{}",
+                    i18n::t("embedded-relay-reserving")
+                );
+                self.relay.reservation = Some(RelayReservation {
+                    listener,
+                    relay,
+                    confirmed: false,
+                    since: Instant::now(),
+                });
+            }
+            Err(error) => {
+                warn!(
+                    %relay,
+                    %address,
+                    error = %format!("{error:#}"),
+                    "{}",
+                    i18n::t("embedded-listener-error")
+                );
+                self.relay.rejected.insert(relay);
+            }
+        }
+    }
+
+    /// Look for a relay server through the DHT, unless the node is already
+    /// dialable or has a reservation in hand.
+    fn search_relay(&mut self, swarm: &mut Swarm<Behaviour>) {
+        if self.relay.reservation.is_some() || Self::has_dialable_address(swarm) {
+            return;
+        }
+        self.reserve_relay(swarm);
+        if self.relay.reservation.is_some() || self.relay.search.is_some() {
+            return;
+        }
+        let now = tokio::time::Instant::now();
+        if self.relay.next_search.is_some_and(|next| now < next) {
+            return;
+        }
+        self.relay.next_search = Some(now + RELAY_SEARCH_INTERVAL);
+        let local_peer_id = *swarm.local_peer_id();
+        let query = swarm.behaviour_mut().kad.get_closest_peers(local_peer_id);
+        self.relay.search = Some(query);
+    }
+
+    /// Remember a relay server that identify told us serves relay reservations,
+    /// and reserve a slot on it if the node needs one.
+    fn on_identify(&mut self, peer: PeerId, info: &identify::Info, swarm: &mut Swarm<Behaviour>) {
+        if !info.protocols.contains(&RELAY_HOP_PROTOCOL) {
+            return;
+        }
+        let Some(address) = relay_candidate_address(info) else {
+            return;
+        };
+        self.relay
+            .candidates
+            .retain(|candidate| candidate.peer != peer);
+        if !self.relay.rejected.contains(&peer) {
+            self.relay.candidates.push(RelayCandidate { peer, address });
+            self.relay.candidates.truncate(RELAY_CANDIDATES);
+        }
+        self.reserve_relay(swarm);
+    }
+
+    fn on_relay_event(&mut self, event: &relay::client::Event, swarm: &mut Swarm<Behaviour>) {
+        if let relay::client::Event::ReservationReqAccepted {
+            relay_peer_id,
+            renewal,
+            limit,
+        } = event
+        {
+            if let Some(reservation) = self.relay.reservation.as_mut() {
+                reservation.confirmed = true;
+            }
+            if !renewal {
+                info!(
+                    relay = %relay_peer_id,
+                    limit = ?limit,
+                    "{}",
+                    i18n::t("embedded-relay-reserved")
+                );
+            }
+            self.announce_pinned_roots(swarm);
+        }
+    }
+
+    /// A relayed listener closed: the reservation is gone, so try another
+    /// relay and give the pinned roots the new address to announce.
+    fn on_listener_closed(
+        &mut self,
+        listener_id: ListenerId,
+        reason: Result<(), std::io::Error>,
+        swarm: &mut Swarm<Behaviour>,
+    ) {
+        let Some(reservation) = self.relay.reservation.as_ref() else {
+            return;
+        };
+        if reservation.listener != listener_id {
+            return;
+        }
+        let reservation = self.relay.reservation.take().expect("checked above");
+        // A relay that answered before is worth asking again; one that refused
+        // the first request is not.
+        if reservation.confirmed {
+            debug!(
+                relay = %reservation.relay,
+                "{}",
+                i18n::t("embedded-relay-reserving")
+            );
+        } else {
+            self.relay.rejected.insert(reservation.relay);
+            if let Err(error) = reason {
+                warn!(
+                    relay = %reservation.relay,
+                    %error,
+                    "{}",
+                    i18n::t("embedded-listener-error")
+                );
+            }
+        }
+        self.relay.next_search = Some(tokio::time::Instant::now() + RELAY_RETRY_DELAY);
+        self.announced_roots.retain(|address| !is_relayed(address));
+        self.search_relay(swarm);
+    }
+
+    /// Retry a reservation that the relay never answered, and look for a relay
+    /// while none is held.
+    fn relay_tick(&mut self, swarm: &mut Swarm<Behaviour>) {
+        if let Some(reservation) = self.relay.reservation.as_ref() {
+            if !reservation.confirmed && reservation.since.elapsed() >= RELAY_RESERVATION_TIMEOUT {
+                let reservation = self.relay.reservation.take().expect("checked above");
+                debug!(
+                    relay = %reservation.relay,
+                    "{}",
+                    i18n::t("embedded-relay-reserving")
+                );
+                self.relay.rejected.insert(reservation.relay);
+                let _ = swarm.remove_listener(reservation.listener);
+                self.relay.next_search = None;
+                self.search_relay(swarm);
+            }
+            return;
+        }
+        self.search_relay(swarm);
     }
 
     /// Record a listen address for the status endpoint, without duplicates.
@@ -1334,13 +1655,31 @@ impl SwarmState {
         match event {
             SwarmEvent::NewListenAddr { address, .. } => {
                 self.remember_listen_addr(&address);
-                // Announce our listen addresses as provider addresses so other
-                // IPFS peers can dial us back over the DHT.
-                swarm.add_external_address(address);
-                self.announce_pinned_roots(swarm);
+                // A relayed listen address omits the relay's peer id; the relay
+                // client behaviour confirms the dialable form itself, with the
+                // peer id in it.
+                if !is_relayed(&address) && is_dialable_external(&address) {
+                    // Announce a public listen address as an external address so
+                    // other IPFS peers can dial us back over the DHT.
+                    swarm.add_external_address(address);
+                    self.announce_pinned_roots(swarm);
+                }
             }
             SwarmEvent::ListenerError { error, .. } => {
                 warn!(error = %format!("{error:#}"), "{}", i18n::t("embedded-listener-error"));
+            }
+            SwarmEvent::ListenerClosed {
+                listener_id,
+                reason,
+                ..
+            } => self.on_listener_closed(listener_id, reason, swarm),
+            SwarmEvent::ExternalAddrConfirmed { address } => {
+                if is_dialable_external(&address) {
+                    self.announce_pinned_roots(swarm);
+                }
+            }
+            SwarmEvent::ExternalAddrExpired { address } => {
+                self.announced_roots.retain(|known| *known != address);
             }
             SwarmEvent::ConnectionEstablished {
                 peer_id,
@@ -1366,56 +1705,7 @@ impl SwarmState {
                 self.connections.closed(peer_id, num_established);
             }
             SwarmEvent::Behaviour(BehaviourEvent::Mdns(mdns::Event::Discovered(peers))) => {
-                let local_id = *swarm.local_peer_id();
-                let mut discovered: HashMap<PeerId, Vec<Multiaddr>> = HashMap::new();
-                for (peer_id, address) in peers {
-                    if peer_id != local_id {
-                        discovered
-                            .entry(peer_id)
-                            .or_default()
-                            .push(dialable_address(&address));
-                    }
-                }
-                for (peer_id, addresses) in discovered {
-                    let tcp: Vec<Multiaddr> = addresses
-                        .iter()
-                        .filter(|address| address.iter().any(|p| matches!(p, Protocol::Tcp(_))))
-                        .cloned()
-                        .collect();
-                    let Some(dial) = tcp
-                        .iter()
-                        .find(|address| !is_loopback(address))
-                        .or_else(|| tcp.first())
-                        .cloned()
-                    else {
-                        continue;
-                    };
-                    debug!(
-                        %peer_id,
-                        %dial,
-                        "{}",
-                        i18n::t("embedded-mdns-discovered")
-                    );
-                    remember_peer(&self.local_peers, peer_id);
-                    for address in &tcp {
-                        swarm
-                            .behaviour_mut()
-                            .kad
-                            .add_address(&peer_id, address.clone());
-                    }
-                    if swarm
-                        .connected_peers()
-                        .any(|connected| *connected == peer_id)
-                    {
-                        continue;
-                    }
-                    let _ = swarm.dial(
-                        DialOpts::peer_id(peer_id)
-                            .addresses(vec![dial])
-                            .condition(PeerCondition::DisconnectedAndNotDialing)
-                            .build(),
-                    );
-                }
+                self.on_mdns_discovered(peers, swarm);
             }
             SwarmEvent::Behaviour(BehaviourEvent::Kad(kad::Event::OutboundQueryProgressed {
                 id,
@@ -1423,7 +1713,89 @@ impl SwarmState {
                 step,
                 ..
             })) => self.on_kad_event(id, result, step.last, swarm),
+            SwarmEvent::Behaviour(BehaviourEvent::Identify(identify::Event::Received {
+                peer_id,
+                info,
+                ..
+            })) => self.on_identify(peer_id, &info, swarm),
+            SwarmEvent::Behaviour(BehaviourEvent::Relay(event)) => {
+                self.on_relay_event(&event, swarm);
+            }
+            SwarmEvent::Behaviour(BehaviourEvent::Dcutr(dcutr::Event {
+                remote_peer_id,
+                result,
+            })) => Self::log_dcutr(remote_peer_id, &result),
             _ => {}
+        }
+    }
+
+    /// Dial peers discovered on the local network and add them to the routing
+    /// table.
+    fn on_mdns_discovered(&self, peers: Vec<(PeerId, Multiaddr)>, swarm: &mut Swarm<Behaviour>) {
+        let local_id = *swarm.local_peer_id();
+        let mut discovered: HashMap<PeerId, Vec<Multiaddr>> = HashMap::new();
+        for (peer_id, address) in peers {
+            if peer_id != local_id {
+                discovered
+                    .entry(peer_id)
+                    .or_default()
+                    .push(dialable_address(&address));
+            }
+        }
+        for (peer_id, addresses) in discovered {
+            let tcp: Vec<Multiaddr> = addresses
+                .iter()
+                .filter(|address| address.iter().any(|p| matches!(p, Protocol::Tcp(_))))
+                .cloned()
+                .collect();
+            let Some(dial) = tcp
+                .iter()
+                .find(|address| !is_loopback(address))
+                .or_else(|| tcp.first())
+                .cloned()
+            else {
+                continue;
+            };
+            debug!(
+                %peer_id,
+                %dial,
+                "{}",
+                i18n::t("embedded-mdns-discovered")
+            );
+            remember_peer(&self.local_peers, peer_id);
+            for address in &tcp {
+                swarm
+                    .behaviour_mut()
+                    .kad
+                    .add_address(&peer_id, address.clone());
+            }
+            if swarm
+                .connected_peers()
+                .any(|connected| *connected == peer_id)
+            {
+                continue;
+            }
+            let _ = swarm.dial(
+                DialOpts::peer_id(peer_id)
+                    .addresses(vec![dial])
+                    .condition(PeerCondition::DisconnectedAndNotDialing)
+                    .build(),
+            );
+        }
+    }
+
+    /// A hole-punch attempt ended; a success means the relayed connection has
+    /// been upgraded to a direct one.
+    fn log_dcutr(
+        remote_peer_id: PeerId,
+        result: &Result<libp2p::swarm::ConnectionId, dcutr::Error>,
+    ) {
+        if result.is_ok() {
+            debug!(
+                peer = %remote_peer_id,
+                "{}",
+                i18n::t("embedded-direct-connection")
+            );
         }
     }
 
@@ -1526,7 +1898,44 @@ impl SwarmState {
                     i18n::t("embedded-dht-bootstrap-incomplete")
                 );
             }
+            kad::QueryResult::GetClosestPeers(Ok(outcome)) => {
+                self.finish_relay_search(id);
+                self.dial_relay_candidates(&outcome.peers, swarm);
+                self.reserve_relay(swarm);
+            }
+            kad::QueryResult::GetClosestPeers(Err(_error)) => self.finish_relay_search(id),
             _ => {}
+        }
+    }
+
+    /// Clear the relay candidate lookup once its result arrived.
+    fn finish_relay_search(&mut self, id: kad::QueryId) {
+        if self.relay.search == Some(id) {
+            self.relay.search = None;
+        }
+    }
+
+    /// The closest peers are ordinary DHT nodes: dial a few of them so identify
+    /// tells us which of them serve relay reservations.
+    fn dial_relay_candidates(&self, peers: &[kad::PeerInfo], swarm: &mut Swarm<Behaviour>) {
+        for peer in peers
+            .iter()
+            .filter(|peer| !self.relay.rejected.contains(&peer.peer_id))
+            .filter(|peer| !peer.addrs.is_empty())
+            .take(RELAY_CANDIDATE_DIALS)
+        {
+            if swarm
+                .connected_peers()
+                .any(|connected| *connected == peer.peer_id)
+            {
+                continue;
+            }
+            let _ = swarm.dial(
+                DialOpts::peer_id(peer.peer_id)
+                    .addresses(peer.addrs.clone())
+                    .condition(PeerCondition::Disconnected)
+                    .build(),
+            );
         }
     }
 
@@ -1675,6 +2084,7 @@ async fn run_swarm(
             _ = retry_tick.tick() => {
                 state.retry_due(&mut swarm);
                 state.trim_connections(&mut swarm);
+                state.relay_tick(&mut swarm);
             }
         }
     }
@@ -2321,6 +2731,50 @@ mod tests {
         insert(&mut store, b"rlocal", local);
         assert!(store.get(&kad::RecordKey::new(&b"rlocal")).is_some());
         assert!(store.get(&kad::RecordKey::new(&b"r2")).is_none());
+    }
+
+    #[test]
+    fn dialable_external_addresses_are_public_dns_or_relayed() {
+        let peer = test_peer(1);
+        for address in [
+            "/ip4/95.216.118.180/tcp/4001".to_string(),
+            "/ip6/2a01:4f8::1/tcp/4001".to_string(),
+            "/dns4/relay.example.com/tcp/4001".to_string(),
+            format!("/ip4/95.216.118.180/tcp/4001/p2p/{peer}/p2p-circuit/p2p/{peer}"),
+        ] {
+            let address: Multiaddr = address.parse().expect("multiaddr");
+            assert!(is_dialable_external(&address), "{address}");
+        }
+        for address in [
+            "/ip4/10.11.12.138/tcp/4001",
+            "/ip4/192.168.1.5/tcp/4001",
+            "/ip4/100.64.0.1/tcp/4001",
+            "/ip4/127.0.0.1/tcp/4001",
+            "/ip4/0.0.0.0/tcp/4001",
+            "/ip6/fdca:5c9:fbc7::892/tcp/4001",
+            "/ip6/fe80::1/tcp/4001",
+        ] {
+            let address: Multiaddr = address.parse().expect("multiaddr");
+            assert!(!is_dialable_external(&address), "{address}");
+        }
+    }
+
+    #[test]
+    fn relay_candidates_skip_rejected_relays() {
+        let first = test_peer(1);
+        let second = test_peer(2);
+        let mut relay = RelayState::default();
+        for peer in [first, second] {
+            relay.candidates.push(RelayCandidate {
+                peer,
+                address: "/ip4/95.216.118.180/tcp/4001".parse().expect("multiaddr"),
+            });
+        }
+        assert_eq!(relay.next_candidate().map(|(peer, _)| peer), Some(first));
+        relay.rejected.insert(first);
+        assert_eq!(relay.next_candidate().map(|(peer, _)| peer), Some(second));
+        relay.rejected.insert(second);
+        assert!(relay.next_candidate().is_none());
     }
 
     #[test]

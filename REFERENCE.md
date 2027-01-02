@@ -1090,12 +1090,12 @@ upstream specification:
 | Files (Kubo default `ipfs add` profile) | UnixFS (`dag-pb`) | `src/embedded/unixfs.rs` |
 | Names | IPNS Record and Protocol | `src/embedded/ipns.rs` |
 | Block exchange | Bitswap (`/ipfs/bitswap/1.2.0`) | `src/embedded/network.rs` |
-| Routing, mDNS, identify, relay | Kademlia DHT (`/ipfs/kad/1.0.0`), mDNS, identify, circuit relay v2 | `src/embedded/network.rs` |
+| Routing, mDNS, identify, relay | Kademlia DHT (`/ipfs/kad/1.0.0`), mDNS, identify, circuit relay v2, DCUtR | `src/embedded/network.rs` |
 
 The normative conformance profile — every subsystem mapped to the upstream
 IPFS/IPLD/libp2p specification, the deliberate non-goals (no gateway, no
 UnixFS directories or HAMT shards, `sha2-256` only, DHT client mode by
-default, no relay reservation, no IPNS pubsub routing), and a verification
+default, no IPNS pubsub routing), and a verification
 checklist using ordinary `ipfs` commands — is
 [`ma-spec/runtime/ipfs-content-v1.md`](https://github.com/ma-dojo/ma-spec/blob/main/runtime/ipfs-content-v1.md).
 
@@ -1118,11 +1118,24 @@ checklist using ordinary `ipfs` commands — is
   four failed attempts, with the `peers` (connected peers) and `routing`
   (routing-table entries) counts; a publication that only completed after
   retries is logged at `info`.
-- `ipfs_announce_addrs` adds external multiaddrs that are announced to IPFS
-  peers in addition to the addresses of the local interfaces — behind NAT, the
-  dialable public address (`/ip4/203.0.113.7/tcp/4011`). They are added before
-  any provider record is published, and a `/p2p/…` suffix is stripped. Only
-  useful together with a non-zero `ipfs_swarm_port`.
+- `ipfs_announce_addrs` announces external multiaddrs to IPFS peers instead of
+  the addresses of the local interfaces — behind NAT, the dialable public
+  address (`/ip4/203.0.113.7/tcp/4011`). They are added before any provider
+  record is published, a `/p2p/…` suffix is stripped, and an explicit announce
+  address stops the automatic relay search described next.
+- A node with no dialable external address (behind NAT, or with
+  `ipfs_swarm_port: 0`) reserves a slot on a circuit relay server and announces
+  the resulting `/p2p-circuit` address, the way Kubo's auto-relay does, so no
+  port forwarding is needed: peers identify themselves as relay servers with
+  the `/libp2p/circuit/relay/0.2.0/hop` protocol, the runtime asks the first
+  candidate it learned from identify (plus the closest DHT peers it dials) for
+  a reservation, and re-announces its pinned roots with the relayed address
+  once the reservation is accepted. `DCUtR` then tries to upgrade a relayed
+  connection to a direct one. A reservation that is refused or unanswered
+  rejects that relay and tries the next; the search repeats every minute
+  while no reservation is held. Only public IP, DNS and `/p2p-circuit`
+  addresses are ever announced — private and loopback listen addresses never
+  reach a provider record.
 - Established libp2p connections are capped (512 total, 448 inbound) and surplus
   connections are trimmed from 448 down to 384, oldest first. Bootstrap, mDNS
   and known-good peers, peers with a pending Bitswap want, peers with Bitswap
@@ -1145,7 +1158,7 @@ seed for the other runtimes on the IPFS layer:
 
 ```yaml
 ipfs_dht_mode: server     # answer inbound DHT queries and store third-party records
-ipfs_swarm_port: 4011     # listen; 0 (the default) is dial-only and announces no address
+ipfs_swarm_port: 4011     # listen; 0 (the default) is dial-only and reserves a relay slot instead
 ```
 
 The seed's libp2p PeerId is derived from its `ipns_secret_key`, so it equals its
@@ -1160,9 +1173,10 @@ ipfs_bootstrap_peers:
 
 A seed answers DHT queries, stores records published by others, and announces
 its own pinned content with its public address, so peers can fetch that content
-over Bitswap directly. It does not make NAT'd runtimes dialable (there is no
-relay reservation); a NAT'd runtime behind a port forward can announce its
-public address with `ipfs_announce_addrs`. A seed serves only content it pins
+over Bitswap directly. A NAT'd runtime becomes dialable through its own circuit
+relay reservation, not through the seed; a NAT'd runtime behind a port forward
+can announce its public address with `ipfs_announce_addrs` instead. A seed
+serves only content it pins
 itself: it is not a mirror of other runtimes' DID documents or manifests. An
 IPNS record still lands on the K closest peers to its name, not necessarily on
 the seed.
@@ -1300,8 +1314,9 @@ are not directly remote-pinned.
 
 The embedded node serves only locally pinned content over Bitswap and
 announces pinned roots as DHT provider records, so the pinning service must
-be able to fetch the DAG from the runtime: set `ipfs_swarm_port` to a real
-listening port (not `0`).
+be able to fetch the DAG from the runtime: a node behind NAT reserves a
+circuit relay slot for that, and a node with an explicit `ipfs_announce_addrs`
+address must also listen on a real port (`ipfs_swarm_port`, not `0`).
 
 ---
 
