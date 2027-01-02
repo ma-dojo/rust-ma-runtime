@@ -66,7 +66,14 @@ A minimal status HTTP server runs on `127.0.0.1:5003` (configurable).
   (`dag_put`, `dag_get`, pin management) that ma-core does not re-export.
   **Embedded mode never calls the Kubo RPC API**, not even as a fallback when
   Kubo happens to run on the same host: missing blocks and IPNS records are
-  fetched from IPFS peers or fail honestly.
+  fetches blocks from IPFS peers or fail honestly.
+  All runtimes on a machine share one content-addressed store — the Debian
+  package sets `XDG_DATA_HOME=/var/lib`, giving `/var/lib/ma/ipfs`. The store
+  holds no keys: only blocks, pin CIDs (named pins use a public `did:` name)
+  and signed IPNS records. Blocks need no coordination, but the pin files and
+  `gc()`'s reachability walk are whole-store state and run under an exclusive
+  lock on `lock` in the store root, so concurrent runtimes cannot drop each
+  other's pins or collect each other's pinned content.
 - **Embedded node: lean, opt-in hosting.** Content is served over Bitswap for
   blocks reachable from this node's own pins only (never cached foreign
   blocks), capped at 4 MiB per block and 64 concurrent inbound streams. Every
@@ -308,7 +315,7 @@ These live in `config.extra` (plain YAML keys in `ma.yaml`):
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `ipfs_backend` | string | `embedded` | `embedded` or `kubo` |
-| `embedded_data_dir` | string | next to the log file (`$XDG_DATA_HOME/ma/ipfs`) | Shared block store, pins and local IPNS records |
+| `embedded_data_dir` | string | `$XDG_DATA_HOME/ma/ipfs` | Shared block store, pins and local IPNS records |
 | `embedded_max_store_bytes` | u64 | 256 MiB | Quota for cached (unpinned) blocks; pinned content is exempt |
 | `embedded_dht_mode` | string | `client` | `client` or `server` |
 | `embedded_bootstrap_peers` | list of multiaddrs | none | Extra peers to dial and use for DHT bootstrapping, added to the public `bootstrap.libp2p.io` peers; `[]` adds none (the public peers remain) |
