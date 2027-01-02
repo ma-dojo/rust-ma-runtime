@@ -15,6 +15,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use cid::multihash::Multihash;
 use cid::Cid;
 use sha2::{Digest, Sha256};
+use tracing::{debug, warn};
 
 use super::limits::Limits;
 use super::{ipns, unixfs};
@@ -101,7 +102,18 @@ impl BlockStore {
         if self.used_bytes().saturating_add(incoming) <= limit {
             return Ok(());
         }
-        let _ = self.gc();
+        match self.gc() {
+            Ok(removed) => debug!(
+                removed,
+                incoming, limit, "block store over quota: reclaimed unreferenced blocks"
+            ),
+            Err(error) => warn!(
+                error = %format!("{error:#}"),
+                incoming,
+                limit,
+                "block store gc failed while making room for a new block"
+            ),
+        }
         if incoming <= limit {
             return Ok(());
         }
@@ -184,7 +196,15 @@ impl BlockStore {
 
     pub fn get_block(&self, cid: &Cid) -> Result<Vec<u8>> {
         let path = self.block_path(cid.hash());
-        fs::read(&path).with_context(|| format!("block {cid} is not in the local block store"))
+        match fs::read(&path) {
+            Ok(bytes) => Ok(bytes),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                bail!("block {cid} is not in the local block store")
+            }
+            Err(err) => {
+                Err(err).with_context(|| format!("reading block {cid} from {}", path.display()))
+            }
+        }
     }
 
     /// Read a content-addressed value as raw bytes, resolving `UnixFS` files.
@@ -215,6 +235,7 @@ impl BlockStore {
         };
         if changed {
             write_pin_file(&self.root, &snapshot)?;
+            debug!(cid, "embedded pin added");
         }
         Ok(())
     }
@@ -233,6 +254,7 @@ impl BlockStore {
         };
         if changed {
             write_pin_file(&self.root, &snapshot)?;
+            debug!(old, new, "embedded pin updated");
         }
         Ok(())
     }
@@ -278,6 +300,9 @@ impl BlockStore {
         }
         let used = block_dir_bytes(&self.root)?;
         *self.used_bytes.lock().expect("used-bytes lock poisoned") = used;
+        if removed > 0 {
+            debug!(removed, used, "embedded block store gc removed blocks");
+        }
         Ok(removed)
     }
 

@@ -19,6 +19,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use cid::Cid;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
+use tracing::debug;
 
 pub use limits::Limits;
 use store::{BlockStore, CODEC_DAG_CBOR};
@@ -128,17 +129,22 @@ impl EmbeddedNode {
         if let Some(name) = path.strip_prefix("/ipns/") {
             let name = name.trim_end_matches('/');
             if name.is_empty() || name.contains('/') {
-                bail!("unsupported IPNS path {path:?}");
+                bail!("unsupported IPNS path {path:?}: expected /ipns/<name>");
             }
-            if let Some(value) = self.resolve_ipns(name)? {
+            let value = self
+                .resolve_ipns(name)
+                .with_context(|| format!("resolving {path}"))?;
+            if let Some(value) = value {
                 return Ok(value
                     .trim_start_matches('/')
                     .strip_prefix("ipfs/")
                     .map_or_else(|| value.trim().to_string(), ToString::to_string));
             }
-            bail!("IPNS name {name} did not resolve locally");
+            bail!("IPNS name {name} has no local record");
         }
-        bail!("unsupported content path {path:?}");
+        bail!(
+            "unsupported content path {path:?}: expected a bare CID, /ipfs/<cid> or /ipns/<name>"
+        );
     }
 
     /// Publish a new IPNS record for `secret`, pointing at `value_cid`.
@@ -175,6 +181,9 @@ impl EmbeddedNode {
         ipns::verify_record(&name_bytes, &record, time::OffsetDateTime::now_utc())
             .context("newly created IPNS record failed verification")?;
         self.store.save_local_ipns(&name_bytes, &record)?;
+        let name = ma_core::ipns_from_secret(*secret)
+            .context("failed to derive the IPNS name from the secret")?;
+        debug!(%name, sequence, %value, "embedded IPNS record published");
         Ok(value)
     }
 
@@ -338,6 +347,54 @@ mod tests {
     #[test]
     fn dht_server_is_opt_in() {
         assert!(!Limits::default().dht_server);
+    }
+
+    #[test]
+    fn errors_say_what_went_wrong() {
+        let root = temp_root("errors");
+        let node = open_node(&root);
+
+        let missing = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+        let err = node.cat_bytes(missing).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains(missing), "{msg}");
+        assert!(msg.contains("not in the local block store"), "{msg}");
+
+        let err = node.dag_get::<serde_json::Value>("not-a-cid").unwrap_err();
+        assert!(format!("{err:#}").contains("invalid CID"), "{err:#}");
+
+        let name = ma_core::ipns_from_secret([3u8; 32]).unwrap();
+        let err = node.resolve_path(&format!("/ipns/{name}")).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("has no local record"),
+            "{err:#}"
+        );
+
+        let err = node.resolve_path("/something/else").unwrap_err();
+        assert!(
+            format!("{err:#}").contains("expected a bare CID"),
+            "{err:#}"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn oversized_block_error_names_the_limit() {
+        let root = temp_root("too-big");
+        let limits = Limits {
+            max_store_block_bytes: 16,
+            ..Limits::default()
+        };
+        let node = EmbeddedNode::open_with_limits(&root, limits).unwrap();
+        let err = node
+            .add_bytes(b"0123456789abcdef0123456789", false)
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("exceeds the 16-byte store block limit"),
+            "{msg}"
+        );
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

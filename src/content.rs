@@ -68,6 +68,8 @@ pub fn install_backend_from_config(config: &Config) -> Result<()> {
     tracing::info!(
         dir = %node.root().display(),
         dht_server = node.limits().dht_server,
+        max_store_bytes = node.limits().max_store_bytes,
+        max_store_block_bytes = node.limits().max_store_block_bytes,
         "content backend: embedded"
     );
     install_embedded(node)
