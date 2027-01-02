@@ -5,9 +5,14 @@
 //! the multihash is the full CID hash (sha2-256 for everything the runtime
 //! writes). Pins are the recursive roots kept alive by `gc()`, stored one CID
 //! per line in `pins`.
+//!
+//! Several runtimes on one machine may share this directory, like one Kubo
+//! repo: blocks are content-addressed and immutable, so they need no
+//! coordination, but the pin files and the reachability walk in `gc()` are
+//! whole-store state and run under an exclusive lock on `lock`.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -72,6 +77,25 @@ impl BlockStore {
         *self.used_bytes.lock().expect("used-bytes lock poisoned")
     }
 
+    /// Hold the store's exclusive cross-process lock for the returned guard.
+    ///
+    /// Releasing is dropping the file. Used for every read-modify-write of the
+    /// pin files and for `gc()`, so two runtimes sharing the directory cannot
+    /// drop each other's pins or collect each other's pinned content.
+    fn lock_store(&self) -> Result<fs::File> {
+        let path = self.root.join("lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("opening store lock {}", path.display()))?;
+        file.lock()
+            .with_context(|| format!("locking block store {}", self.root.display()))?;
+        Ok(file)
+    }
+
     fn block_path(&self, hash: &Multihash<64>) -> PathBuf {
         let hex = hex::encode(hash.to_bytes());
         let shard = hex.get(..2).unwrap_or("00");
@@ -87,7 +111,9 @@ impl BlockStore {
             fs::create_dir_all(parent)
                 .with_context(|| format!("creating block shard {}", parent.display()))?;
         }
-        let tmp = path.with_extension("tmp");
+        // Blocks are shared between runtimes, so two of them can write the same
+        // content at once; a per-process temp name keeps their writes apart.
+        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
         fs::write(&tmp, bytes).with_context(|| format!("writing block {}", tmp.display()))?;
         fs::rename(&tmp, &path).with_context(|| format!("committing block {}", path.display()))?;
         {
@@ -253,35 +279,41 @@ impl BlockStore {
     // ── Pins ────────────────────────────────────────────────────────────────
 
     pub fn pin_add(&self, cid: &str) -> Result<()> {
+        let _lock = self.lock_store()?;
         self.require_stored(cid)?;
-        let (changed, snapshot) = {
-            let mut pins = self.pins.lock().expect("pin lock poisoned");
-            let changed = pins.insert(cid.to_string());
-            (changed, pins.clone())
-        };
-        if changed {
-            write_pin_file(&self.root, &snapshot)?;
-            self.invalidate_reachable();
+        let mut pins = read_pin_file(&self.root)?;
+        if pins.insert(cid.to_string()) {
+            write_pin_file(&self.root, &pins)?;
             debug!(%cid, "{}", i18n::t("embedded-pin-updated"));
         }
+        self.replace_pins(pins);
         Ok(())
     }
 
     /// Replace `old` with `new` in the pin set, adding `new` if `old` was not
     /// pinned (matching Kubo's `pin/update` followed by `pin/add`).
     pub fn pin_update(&self, old: &str, new: &str) -> Result<()> {
+        let _lock = self.lock_store()?;
         self.require_stored(new)?;
-        let (changed, snapshot) = {
-            let mut pins = self.pins.lock().expect("pin lock poisoned");
-            let changed = pins.remove(old) | pins.insert(new.to_string());
-            (changed, pins.clone())
-        };
-        if changed {
-            write_pin_file(&self.root, &snapshot)?;
-            self.invalidate_reachable();
+        let mut pins = read_pin_file(&self.root)?;
+        if pins.remove(old) | pins.insert(new.to_string()) {
+            write_pin_file(&self.root, &pins)?;
             debug!(%old, %new, "{}", i18n::t("embedded-pin-updated"));
         }
+        self.replace_pins(pins);
         Ok(())
+    }
+
+    /// Adopt a freshly read pin set and drop the cached reachability.
+    fn replace_pins(&self, pins: BTreeSet<String>) {
+        *self.pins.lock().expect("pin lock poisoned") = pins;
+        self.invalidate_reachable();
+    }
+
+    /// Adopt a freshly read named-pin set and drop the cached reachability.
+    fn replace_named_pins(&self, named: BTreeMap<String, String>) {
+        *self.named_pins.lock().expect("named-pin lock poisoned") = named;
+        self.invalidate_reachable();
     }
 
     pub fn pins(&self) -> Vec<String> {
@@ -316,18 +348,15 @@ impl BlockStore {
     /// each revision is a new CID and the previous one should stop being kept
     /// alive.
     pub fn pin_named(&self, name: &str, cid: &str) -> Result<()> {
+        let _lock = self.lock_store()?;
         self.require_stored(cid)?;
-        let (changed, snapshot) = {
-            let mut named = self.named_pins.lock().expect("named-pin lock poisoned");
-            let changed = named.get(name).map(String::as_str) != Some(cid);
+        let mut named = read_named_pin_file(&self.root)?;
+        if named.get(name).map(String::as_str) != Some(cid) {
             named.insert(name.to_string(), cid.to_string());
-            (changed, named.clone())
-        };
-        if changed {
-            write_named_pin_file(&self.root, &snapshot)?;
-            self.invalidate_reachable();
+            write_named_pin_file(&self.root, &named)?;
             debug!(%name, %cid, "{}", i18n::t("embedded-pin-updated"));
         }
+        self.replace_named_pins(named);
         Ok(())
     }
 
@@ -343,6 +372,11 @@ impl BlockStore {
     /// Remove every block not reachable from a pinned root. Returns the number
     /// of blocks deleted.
     pub fn gc(&self) -> Result<usize> {
+        let _lock = self.lock_store()?;
+        // Re-read the pin files: another runtime sharing this directory may
+        // have pinned content since this one opened the store.
+        self.replace_pins(read_pin_file(&self.root)?);
+        self.replace_named_pins(read_named_pin_file(&self.root)?);
         let reachable = self.reachable_from_pins();
         let mut removed = 0usize;
         for path in block_paths(&self.root)? {
@@ -589,6 +623,24 @@ mod tests {
         let roots = store.pinned_roots();
         assert!(roots.contains(&plain));
         assert!(roots.contains(&named));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn stores_sharing_a_directory_keep_each_others_pins() {
+        let root = temp_root("shared");
+        let first = BlockStore::open(&root, Limits::default()).unwrap();
+        let second = BlockStore::open(&root, Limits::default()).unwrap();
+        let pinned_by_first = first.put_block(b"first", CODEC_DAG_CBOR).unwrap();
+        let pinned_by_second = second.put_block(b"second", CODEC_DAG_CBOR).unwrap();
+        first.pin_add(&pinned_by_first).unwrap();
+        second.pin_add(&pinned_by_second).unwrap();
+        first.gc().unwrap();
+        for cid in [pinned_by_first, pinned_by_second] {
+            let parsed = Cid::try_from(cid.as_str()).unwrap();
+            assert!(first.has_block(&parsed), "gc dropped {cid}");
+        }
+        assert_eq!(first.pins().len(), 2);
         let _ = fs::remove_dir_all(root);
     }
 }
