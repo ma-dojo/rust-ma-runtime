@@ -153,6 +153,20 @@ impl IpldLink {
 
 // ── Local (intra-runtime) message ─────────────────────────────────────────────
 
+const MESSAGE_ID_ALPHABET: &[u8] =
+    b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_-";
+const MESSAGE_ID_LEN: usize = 21;
+
+/// Generate a nanoid-style message ID using the wire-format alphabet.
+#[must_use]
+pub fn new_message_id() -> String {
+    use rand::RngExt;
+    let mut rng = rand::rng();
+    (0..MESSAGE_ID_LEN)
+        .map(|_| MESSAGE_ID_ALPHABET[rng.random_range(0..MESSAGE_ID_ALPHABET.len())] as char)
+        .collect()
+}
+
 /// An intra-runtime message.  Follows the same schema as `ma_core::Message`
 /// but no signature is required — the runtime is the trusted authority for
 /// local dispatch. Plugin-facing `from` and `to` values should still be full
@@ -164,8 +178,8 @@ pub struct LocalMessage {
     pub to: String,
     /// Unix epoch seconds.
     pub created_at: u64,
-    /// Expiry as Unix epoch seconds (0 = never expires). Field name matches
-    /// the canonical wire format (ma-messaging-format-v1.md §2, `exp`) and
+    /// Expiry as Unix epoch seconds. Field name matches the canonical wire
+    /// format (ma-messaging-format-v1.md §1.1, `exp`) and
     /// `ma_core::Message.exp` exactly — not spelled out as `expires`.
     pub exp: u64,
     pub reply_to: Option<String>,
@@ -210,8 +224,8 @@ pub struct PluginMsg {
     pub to: String,
     /// Unix epoch seconds.
     pub created_at: u64,
-    /// Expiry as Unix epoch seconds (0 = never expires). Matches the wire
-    /// format's `exp` field name exactly.
+    /// Expiry as Unix epoch seconds. Matches the wire format's `exp` field
+    /// name exactly.
     pub exp: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<String>,
@@ -839,11 +853,20 @@ pub struct SetBehaviourRequest {
 #[cfg(test)]
 mod tests {
     use super::{
-        allowed_hosts_from_attributes, effective_attribute, is_genesis_entity,
+        allowed_hosts_from_attributes, effective_attribute, is_genesis_entity, new_message_id,
         resolve_kind_extends, routing_prefix_for, EntityNode, Evaluator, IpldLink, KindNode,
         KindTree, RuntimeManifest,
     };
     use std::collections::BTreeMap;
+
+    #[test]
+    fn message_ids_are_nanoid_style() {
+        let id = new_message_id();
+        assert_eq!(id.len(), 21);
+        assert!(id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'));
+    }
 
     #[test]
     fn kind_tree_nested_serialisation() {

@@ -19,12 +19,12 @@ use ma_core::{
 use tokio::sync::mpsc::{Receiver, Sender};
 use tokio::sync::{Mutex, RwLock, Semaphore};
 use tracing::{debug, error, info, warn};
-use uuid::Uuid;
 use zeroize::Zeroize;
 
 use crate::acl::{AclCache, GroupCache, SharedAcl};
 use crate::entity::{
-    CastInput, EntityNode, IpldLink, KindRegistry, Lifecycle, LocalMessage, PluginMsg, SendEnvelope,
+    new_message_id, CastInput, EntityNode, IpldLink, KindRegistry, Lifecycle, LocalMessage,
+    PluginMsg, SendEnvelope,
 };
 use crate::ipfs::IpfsServiceState;
 use crate::manifest::ManifestWriter;
@@ -170,12 +170,13 @@ async fn dispatch_local_plugin_envelope(args: LocalDispatchArgs) {
         return;
     };
 
+    let now_secs = status::now_unix_secs();
     let local_msg = LocalMessage {
-        id: Uuid::new_v4().to_string(),
+        id: new_message_id(),
         from: local_actor_url(&our_did, &sender_fragment),
         to: local_actor_url(&our_did, &target_fragment),
-        created_at: status::now_unix_secs(),
-        exp: 0,
+        created_at: now_secs,
+        exp: now_secs.saturating_add(ma_core::DEFAULT_MESSAGE_TTL_SECS),
         reply_to: env.reply_to.clone(),
         message_type: msg_type,
         content_type: env.content_type.clone(),

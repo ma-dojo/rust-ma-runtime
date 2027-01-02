@@ -32,7 +32,7 @@ use ma_core::{CONTENT_TYPE_TERM, MESSAGE_TYPE_MESSAGE};
 use tokio_cron_scheduler::{Job, JobScheduler};
 use tracing::{trace, warn};
 
-use crate::entity::{CastInput, LocalMessage};
+use crate::entity::{new_message_id, CastInput, LocalMessage};
 use crate::manifest::ManifestWriter;
 use crate::plugin::EntityRegistry;
 
@@ -408,19 +408,12 @@ pub async fn dispatch_scheduled(
         .unwrap_or_default()
         .as_secs();
 
-    // Produce a stable message ID from the timestamp + fragment without
-    // pulling in a uuid dep here — blake3 is already available.
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(&now_secs.to_le_bytes());
-    hasher.update(fragment.as_bytes());
-    let id = hasher.finalize().to_hex()[..16].to_string();
-
     let local_msg = LocalMessage {
-        id,
+        id: new_message_id(),
         from: format!("{}#scheduler", ctx.our_did),
         to: format!("{}#{}", ctx.our_did, fragment),
         created_at: now_secs,
-        exp: 0,
+        exp: now_secs.saturating_add(ma_core::DEFAULT_MESSAGE_TTL_SECS),
         reply_to: None,
         message_type: MESSAGE_TYPE_MESSAGE.to_string(),
         content_type: CONTENT_TYPE_TERM.to_string(),
