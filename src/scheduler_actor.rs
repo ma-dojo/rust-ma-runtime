@@ -317,7 +317,7 @@ fn log_scheduled_reply(
                 from = %input.msg.from,
                 reply_to = %reply_to,
                 content_len = content.len(),
-                error = %error,
+                error = %format!("{error:#}"),
                 "{}",
                 crate::i18n::t("scheduled-dispatch-error")
             );
@@ -334,7 +334,7 @@ fn log_scheduled_reply(
                 from = %input.msg.from,
                 reply_to = %reply_to,
                 schedules = ?schedules,
-                error = %error,
+                error = %format!("{error:#}"),
                 "{}",
                 crate::i18n::t("scheduled-dispatch-error")
             );
@@ -479,7 +479,7 @@ async fn process_schedule_registration(
 
     if let Some(job_id) = attempt.previous_job {
         if let Err(e) = sched.remove(&job_id).await {
-            warn!(from = %from, schedule = %req.schedule_key, error = %e, "scheduler: failed to remove previous schedule job");
+            warn!(from = %from, schedule = %req.schedule_key, error = %format!("{e:#}"), "scheduler: failed to remove previous schedule job");
         } else {
             trace!(
                 from = %from,
@@ -533,7 +533,7 @@ async fn process_schedule_registration(
         }
         Err(e) => {
             schedule_registry.rollback_registration(&req.schedule_key, attempt.version);
-            warn!(target = %req.fragment, from = %from, schedule = %req.schedule_key, error = %e, "scheduler: failed to register schedule");
+            warn!(target = %req.fragment, from = %from, schedule = %req.schedule_key, error = %format!("{e:#}"), "scheduler: failed to register schedule");
         }
     }
 }
@@ -550,7 +550,7 @@ async fn handle_registered_schedule_job(
     match schedule_registry.commit_registration(schedule_key, new_version, job_id) {
         RegistrationCommit::Superseded => {
             if let Err(e) = sched.remove(&job_id).await {
-                warn!(from = %from, schedule = %schedule_key, error = %e, "scheduler: failed to remove superseded schedule job");
+                warn!(from = %from, schedule = %schedule_key, error = %format!("{e:#}"), "scheduler: failed to remove superseded schedule job");
             } else {
                 trace!(
                     from = %from,

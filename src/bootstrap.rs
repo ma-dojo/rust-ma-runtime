@@ -167,7 +167,7 @@ fn remote_pin_setup(config: &ma_core::Config, embedded: bool) -> Option<RemotePi
         Ok(None) => return None,
         Err(err) => {
             tracing::warn!(
-                error = %err,
+                error = %format!("{err:#}"),
                 "{}",
                 crate::i18n::t("bootstrap-remote-root-pin-misconfigured")
             );
@@ -443,7 +443,7 @@ pub async fn apply_kinds_overlay(
         tracing::warn!(
             old = %root_cid,
             new = %new_root_cid,
-            error = %e,
+            error = %format!("{e:#}"),
             "{}",
             crate::i18n::t("bootstrap-kinds-overlay-pin-update-failed")
         );
@@ -558,7 +558,7 @@ pub async fn build_manifest(
             tracing::warn!(
                 old = %old,
                 new = %root_cid,
-                error = %e,
+                error = %format!("{e:#}"),
                 "{}",
                 crate::i18n::t("bootstrap-root-pin-update-failed")
             );
@@ -574,7 +574,7 @@ pub async fn build_manifest(
     if let Err(error) = replace_remote_root_pin(remote_pin, &root_cid).await {
         tracing::warn!(
             root_cid = %root_cid,
-            error = %error,
+            error = %format!("{error:#}"),
             "{}",
             crate::i18n::t("bootstrap-root-pin-replacement-failed")
         );
@@ -838,7 +838,7 @@ fn log_routing_prefix(
         Err(error) => {
             tracing::warn!(
                 entity = %name,
-                error = %error,
+                error = %format!("{error:#}"),
                 "{}",
                 crate::i18n::t("routing-prefix-invalid")
             );
@@ -930,7 +930,7 @@ async fn load_jobs_in_parallel(env: Arc<LoadEnv>, jobs: Vec<LoadJob>) -> Vec<Ent
             Ok(Some(outcome)) => outcomes.push(outcome),
             Ok(None) => {}
             Err(error) => tracing::warn!(
-                error = %error,
+                error = %format!("{error:#}"),
                 "{}",
                 crate::i18n::t("entity-load-failed")
             ),
@@ -967,7 +967,7 @@ async fn fetch_entity_kinds(
             Ok(Some(item)) => fetched.push(item),
             Ok(None) => {}
             Err(error) => tracing::warn!(
-                error = %error,
+                error = %format!("{error:#}"),
                 "{}",
                 crate::i18n::t("bootstrap-entity-registry-fetch-failed")
             ),
@@ -997,7 +997,7 @@ pub async fn load_entities(args: LoadEntitiesArgs<'_>) -> (usize, Option<String>
         Err(e) => {
             tracing::error!(
                 root_cid = %root_cid,
-                error = %e,
+                error = %format!("{e:#}"),
                 "{}",
                 crate::i18n::t("bootstrap-manifest-fetch-failed")
             );
@@ -1074,7 +1074,7 @@ fn group_load_jobs(
                 Err(error) => {
                     tracing::warn!(
                         name = %job.name,
-                        error = %error,
+                        error = %format!("{error:#}"),
                         "{}",
                         crate::i18n::t("boot-phase-invalid")
                     );
@@ -1125,13 +1125,13 @@ async fn apply_load_outcomes(
     match content::dag_put(kubo_url, manifest).await {
         Ok(new_root) => {
             if let Err(e) = content::pin_update(kubo_url, root_cid, &new_root).await {
-                tracing::warn!(old = %root_cid, new = %new_root, error = %e, "{}", crate::i18n::t("bootstrap-lifecycle-manifest-pin-update-failed"));
+                tracing::warn!(old = %root_cid, new = %new_root, error = %format!("{e:#}"), "{}", crate::i18n::t("bootstrap-lifecycle-manifest-pin-update-failed"));
             }
             tracing::info!(root_cid = %new_root, "{}", crate::i18n::t("bootstrap-lifecycle-manifest-published"));
             (loaded, Some(new_root))
         }
         Err(e) => {
-            tracing::warn!(error = %e, "{}", crate::i18n::t("bootstrap-lifecycle-manifest-publish-failed"));
+            tracing::warn!(error = %format!("{e:#}"), "{}", crate::i18n::t("bootstrap-lifecycle-manifest-publish-failed"));
             (loaded, None)
         }
     }
@@ -1154,7 +1154,7 @@ async fn hydrate_kind_registry(
             let raw_kind: KindNode = match content::dag_get(&kubo_url, &cid).await {
                 Ok(k) => k,
                 Err(e) => {
-                    tracing::warn!(protocol = %protocol, cid = %cid, error = %e, "{}", crate::i18n::t("bootstrap-kind-registry-fetch-log-failed"));
+                    tracing::warn!(protocol = %protocol, cid = %cid, error = %format!("{e:#}"), "{}", crate::i18n::t("bootstrap-kind-registry-fetch-log-failed"));
                     return None;
                 }
             };
@@ -1164,7 +1164,7 @@ async fn hydrate_kind_registry(
                     Err(e) => {
                         tracing::warn!(
                             protocol = %protocol,
-                            error = %e,
+                            error = %format!("{e:#}"),
                             "{}",
                             crate::i18n::t("bootstrap-kind-registry-extends-failed")
                         );
@@ -1183,7 +1183,7 @@ async fn hydrate_kind_registry(
             Ok(Some(item)) => hydrated.push(item),
             Ok(None) => {}
             Err(error) => tracing::warn!(
-                error = %error,
+                error = %format!("{error:#}"),
                 "{}",
                 crate::i18n::t("bootstrap-kind-registry-fetch-log-failed")
             ),
@@ -1210,7 +1210,7 @@ async fn load_entity_and_kind(
             tracing::warn!(
                 name = %name,
                 cid = %link.cid,
-                error = %e,
+                error = %format!("{e:#}"),
                 "{}",
                 crate::i18n::t("bootstrap-entity-registry-fetch-failed")
             );
@@ -1243,7 +1243,7 @@ async fn load_entity_and_kind(
                 name = %name,
                 kind = %node.kind,
                 cid = %kind_link.cid,
-                error = %e,
+                error = %format!("{e:#}"),
                 "{}",
                 crate::i18n::t("bootstrap-entity-registry-kind-fetch-failed")
             );
@@ -1258,7 +1258,7 @@ async fn load_entity_and_kind(
                 tracing::warn!(
                     name = %name,
                     kind = %node.kind,
-                    error = %e,
+                    error = %format!("{e:#}"),
                     "{}",
                     crate::i18n::t("bootstrap-entity-registry-kind-extends-failed")
                 );
@@ -1330,7 +1330,7 @@ async fn load_wasm_entity(args: LoadEntityArgs<'_>) -> Option<LoadedEntity> {
             })
         }
         Err(e) => {
-            tracing::warn!(name = %args.name, error = %e, "{}", crate::i18n::t("entity-load-failed"));
+            tracing::warn!(name = %args.name, error = %format!("{e:#}"), "{}", crate::i18n::t("entity-load-failed"));
             None
         }
     }
@@ -1371,7 +1371,7 @@ async fn load_native_entity(
             })
         }
         Err(e) => {
-            tracing::warn!(name = %args.name, error = %e, "{}", crate::i18n::t("entity-load-failed"));
+            tracing::warn!(name = %args.name, error = %format!("{e:#}"), "{}", crate::i18n::t("entity-load-failed"));
             None
         }
     }
@@ -1414,7 +1414,7 @@ async fn persist_initialised_transition(
             Some(IpldLink::new(new_cid))
         }
         Err(e) => {
-            tracing::warn!(name = %args.name, error = %e, "{}", crate::i18n::t("bootstrap-entity-lifecycle-update-failed"));
+            tracing::warn!(name = %args.name, error = %format!("{e:#}"), "{}", crate::i18n::t("bootstrap-entity-lifecycle-update-failed"));
             None
         }
     }
@@ -1458,7 +1458,7 @@ pub async fn save_all_entity_states(
                     let mut entity_node: EntityNode = match content::dag_get(&kubo_url, &entity_link.cid).await {
                         Ok(n) => n,
                         Err(e) => {
-                            tracing::warn!(name = %name, error = %e, "{}", crate::i18n::t("bootstrap-entity-state-update-fetch-failed"));
+                            tracing::warn!(name = %name, error = %format!("{e:#}"), "{}", crate::i18n::t("bootstrap-entity-state-update-fetch-failed"));
                             continue;
                         }
                     };

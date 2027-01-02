@@ -317,11 +317,11 @@ fn make_random_job(sched: JobScheduler, args: ScheduleJobArgs, max_secs: u64) ->
                 match make_random_job(sched.clone(), args.clone(), max_secs) {
                     Ok(next) => {
                         if let Err(e) = sched.add(next).await {
-                            warn!(fragment = %args.fragment, error = %e, "{}", crate::i18n::t("schedule-random-reschedule-failed"));
+                            warn!(fragment = %args.fragment, error = %format!("{e:#}"), "{}", crate::i18n::t("schedule-random-reschedule-failed"));
                         }
                     }
                     Err(e) => {
-                        warn!(fragment = %args.fragment, error = %e, "{}", crate::i18n::t("schedule-random-create-failed"));
+                        warn!(fragment = %args.fragment, error = %format!("{e:#}"), "{}", crate::i18n::t("schedule-random-create-failed"));
                     }
                 }
             } else {
@@ -429,7 +429,7 @@ pub async fn dispatch_scheduled(
     let result = match result {
         Ok(r) => r,
         Err(e) => {
-            warn!(fragment = %fragment, error = %e, "{}", crate::i18n::t("scheduled-dispatch-error"));
+            warn!(fragment = %fragment, error = %format!("{e:#}"), "{}", crate::i18n::t("scheduled-dispatch-error"));
             return;
         }
     };

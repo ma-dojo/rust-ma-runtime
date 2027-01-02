@@ -3,6 +3,15 @@ ma-runtime (0.8.3-dev) unstable; urgency=medium
   * Document the IPFS content backend in REFERENCE.md: each subsystem mapped
     to the upstream IPFS, IPLD and libp2p specification it implements, the
     deliberate non-goals, and a verification checklist
+  * Cache Operator app assets under $XDG_DATA_HOME/ma/operator-cache and fall
+    back to the last cached copy when the source cannot be reached; resolve
+    /ipfs/<cid>/… and /ipns/<name>/… subpaths through UnixFS directory links
+  * Accept Kademlia DHT messages larger than 16 KiB so IPNS lookups and
+    provider queries complete against go-libp2p peers; re-announce pinned
+    roots as provider records once the node has a listen address
+  * Fetch a block that neither the local store nor any IPFS peer provides over
+    an HTTP gateway (ipfs_gateway_url, default the bundled ma-core gateway)
+    and verify it against its CID before caching it
 
  -- Lars Bahner <bahner@debian.org>  Sat, 02 Jan 2027 11:17:32 +0100
 

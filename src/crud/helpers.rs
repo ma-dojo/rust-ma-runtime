@@ -168,7 +168,7 @@ pub(super) async fn group_cache_update(ctx: &CrudHandlerCtx, name: &str, cid: &s
             info!(name = %name, %cid, "group loaded into cache");
         }
         Err(e) => {
-            warn!(name = %name, %cid, error = %e, "failed to load group into cache");
+            warn!(name = %name, %cid, error = %format!("{e:#}"), "failed to load group into cache");
         }
     }
 }
@@ -222,7 +222,7 @@ async fn load_raw_kind_nodes(
                 raw_kinds.insert(protocol, kind);
             }
             Err(e) => {
-                warn!(protocol = %protocol, cid = %link.cid, error = %e, "failed to fetch kind node for dependency reload");
+                warn!(protocol = %protocol, cid = %link.cid, error = %format!("{e:#}"), "failed to fetch kind node for dependency reload");
             }
         }
     }
@@ -303,7 +303,7 @@ async fn hydrate_affected_kind_registry(
             match crate::entity::resolve_kind_extends(&ctx.kubo_rpc_url, manifest, raw_kind).await {
                 Ok(kind) => kind,
                 Err(e) => {
-                    warn!(protocol = %protocol, error = %e, "failed to resolve kind dependency for reload");
+                    warn!(protocol = %protocol, error = %format!("{e:#}"), "failed to resolve kind dependency for reload");
                     continue;
                 }
             }
@@ -382,7 +382,7 @@ pub(super) async fn spawn_kind_dependency_reloads_for(
         {
             Ok(entity) => entity,
             Err(e) => {
-                warn!(name = %name, cid = %link.cid, error = %e, "failed to fetch entity node for dependency reload");
+                warn!(name = %name, cid = %link.cid, error = %format!("{e:#}"), "failed to fetch entity node for dependency reload");
                 continue;
             }
         };
@@ -502,7 +502,7 @@ async fn resolve_kind_node_for_reload(
                 warn!(
                     name = %name,
                     kind = %entity_kind,
-                    error = %e,
+                    error = %format!("{e:#}"),
                     "{}",
                     crate::i18n::t("entity-reload-kind-lookup-failed")
                 );
@@ -531,7 +531,7 @@ async fn resolve_kind_node_for_reload(
             warn!(
                 name = %name,
                 kind = %entity_kind,
-                error = %e,
+                error = %format!("{e:#}"),
                 "{}",
                 crate::i18n::t("entity-reload-kind-fetch-failed")
             );
@@ -548,7 +548,7 @@ async fn resolve_kind_node_for_reload(
                 warn!(
                     name = %name,
                     kind = %entity_kind,
-                    error = %e,
+                    error = %format!("{e:#}"),
                     "{}",
                     crate::i18n::t("entity-reload-kind-extends-failed")
                 );
@@ -582,7 +582,7 @@ async fn refresh_entity_before_reload(
                 warn!(
                     name = %name,
                     cid = %cid,
-                    error = %e,
+                    error = %format!("{e:#}"),
                     "{}",
                     crate::i18n::t("entity-reload-manifest-state-update-failed")
                 );
@@ -596,7 +596,7 @@ async fn refresh_entity_before_reload(
             warn!(
                 name = %name,
                 timeout_ms = ctx.reload_shutdown_timeout.as_millis(),
-                error = %e,
+                error = %format!("{e:#}"),
                 "{}",
                 crate::i18n::t("entity-reload-state-persist-failed")
             );
@@ -611,7 +611,7 @@ async fn refresh_entity_before_reload(
             let reason = format!("failed to reload current entity node after saving state: {e}");
             warn!(
                 name = %name,
-                error = %e,
+                error = %format!("{e:#}"),
                 "{}",
                 crate::i18n::t("entity-reload-current-node-load-failed")
             );
@@ -652,7 +652,7 @@ async fn finish_reload(
                 Err(e) => {
                     warn!(
                         name = %name,
-                        error = %e,
+                        error = %format!("{e:#}"),
                         "{}",
                         crate::i18n::t("entity-reload-state-produced-failed")
                     );
@@ -684,7 +684,7 @@ async fn finish_reload(
                     Err(e) => {
                         warn!(
                             name = %name,
-                            error = %e,
+                            error = %format!("{e:#}"),
                             "{}",
                             crate::i18n::t("entity-reloaded-manifest-update-failed")
                         );
@@ -696,7 +696,7 @@ async fn finish_reload(
             let reason = format!("failed to load entity plugin: {e}");
             error!(
                 name = %name,
-                error = %e,
+                error = %format!("{e:#}"),
                 "{}",
                 crate::i18n::t("entity-reload-failed")
             );
@@ -941,7 +941,7 @@ async fn mark_entity_reload_failed(
         .set_entity_reload_error(name, Some(reason))
         .await
     {
-        warn!(name = %name, reason = %reason, error = %e, "failed to persist entity reload error");
+        warn!(name = %name, reason = %reason, error = %format!("{e:#}"), "failed to persist entity reload error");
     }
 }
 

@@ -156,7 +156,7 @@ async fn upsert_kind(
     if let Err(error) = crate::entity::routing_prefix_from_attributes(&kind_node.attributes) {
         tracing::warn!(
             protocol = %protocol_id,
-            error = %error,
+            error = %format!("{error:#}"),
             "{}",
             crate::i18n::t("routing-prefix-invalid")
         );
@@ -165,7 +165,7 @@ async fn upsert_kind(
     if let Err(error) = crate::entity::boot_phase_from_attributes(&kind_node.attributes) {
         tracing::warn!(
             protocol = %protocol_id,
-            error = %error,
+            error = %format!("{error:#}"),
             "{}",
             crate::i18n::t("boot-phase-invalid")
         );
@@ -187,12 +187,12 @@ async fn upsert_kind(
                     tracing::info!(protocol = %protocol_id, reload_count, "kind dependents scheduled for reload");
                 }
                 Err(e) => {
-                    tracing::warn!(protocol = %protocol_id, error = %e, "failed to schedule kind dependent reloads");
+                    tracing::warn!(protocol = %protocol_id, error = %format!("{e:#}"), "failed to schedule kind dependent reloads");
                 }
             }
         }
         Err(e) => {
-            tracing::warn!(protocol = %protocol_id, error = %e, "failed to build runtime config for kind dependent reloads");
+            tracing::warn!(protocol = %protocol_id, error = %format!("{e:#}"), "failed to build runtime config for kind dependent reloads");
         }
     }
     send_crud_ok_cid(message, reply_type, ctx, &cid).await
@@ -258,7 +258,7 @@ async fn schedule_overlay_reloads(ctx: &CrudHandlerCtx, changed_protocols: &[Str
     let runtime_config = match runtime_config_snapshot(ctx).await {
         Ok(runtime_config) => runtime_config,
         Err(e) => {
-            tracing::warn!(error = %e, "failed to build runtime config for kind overlay reloads");
+            tracing::warn!(error = %format!("{e:#}"), "failed to build runtime config for kind overlay reloads");
             return;
         }
     };
@@ -271,7 +271,7 @@ async fn schedule_overlay_reloads(ctx: &CrudHandlerCtx, changed_protocols: &[Str
             );
         }
         Err(e) => {
-            tracing::warn!(changed = changed_protocols.len(), error = %e, "failed to schedule kind overlay dependent reloads");
+            tracing::warn!(changed = changed_protocols.len(), error = %format!("{e:#}"), "failed to schedule kind overlay dependent reloads");
         }
     }
 }

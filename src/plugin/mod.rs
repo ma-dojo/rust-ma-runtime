@@ -617,7 +617,7 @@ impl EntityPlugin {
                         attempt = attempt_idx + 1,
                         max_attempts = ENTITY_LOAD_BACKOFF_SECS.len() + 1,
                         delay_secs,
-                        error = %err,
+                        error = %format!("{err:#}"),
                         "entity plugin load failed; retrying after Fibonacci backoff"
                     );
                     last_error = Some(err);
@@ -675,7 +675,7 @@ impl EntityPlugin {
                 id = %input.msg.id,
                 content_len = input.msg.content.len(),
                 verb = ?message_verb,
-                error = %error,
+                error = %format!("{error:#}"),
                 "plugin dispatch failed"
             ),
         }
@@ -802,13 +802,13 @@ impl EntityPlugin {
                         backoff = std::time::Duration::from_secs(1);
                     }
                     Err(error) => {
-                        warn!(fragment = %self.fragment, cid = %cid, error = %error, source, "failed to update manifest with entity state");
+                        warn!(fragment = %self.fragment, cid = %cid, error = %format!("{error:#}"), source, "failed to update manifest with entity state");
                         tokio::time::sleep(backoff).await;
                         backoff = (backoff * 2).min(std::time::Duration::from_secs(30));
                     }
                 },
                 Err(error) => {
-                    warn!(fragment = %self.fragment, error = %error, source, retry_after_secs = backoff.as_secs(), "failed to persist entity state");
+                    warn!(fragment = %self.fragment, error = %format!("{error:#}"), source, retry_after_secs = backoff.as_secs(), "failed to persist entity state");
                     tokio::time::sleep(backoff).await;
                     backoff = (backoff * 2).min(std::time::Duration::from_secs(30));
                 }
@@ -820,7 +820,7 @@ impl EntityPlugin {
                 }
                 Ok(None) => break,
                 Err(error) => {
-                    warn!(fragment = %self.fragment, error = %error, source, "failed to inspect pending entity state after persist attempt");
+                    warn!(fragment = %self.fragment, error = %format!("{error:#}"), source, "failed to inspect pending entity state after persist attempt");
                     break;
                 }
             }
@@ -833,7 +833,7 @@ impl EntityPlugin {
             }
             Ok(None) => {}
             Err(error) => {
-                warn!(fragment = %self.fragment, error = %error, source, "failed to inspect pending entity state after persist loop finished");
+                warn!(fragment = %self.fragment, error = %format!("{error:#}"), source, "failed to inspect pending entity state after persist loop finished");
             }
         }
     }

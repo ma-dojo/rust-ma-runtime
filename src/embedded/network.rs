@@ -52,6 +52,13 @@ const KAD_PROTOCOL: StreamProtocol = StreamProtocol::new("/ipfs/kad/1.0.0");
 const BITSWAP_PROTOCOL: StreamProtocol = StreamProtocol::new("/ipfs/bitswap/1.2.0");
 const IDENTIFY_PROTOCOL: &str = "/ipfs/id/1.0.0";
 
+/// Largest Kademlia packet this node accepts. `libp2p-kad` defaults to 16 KiB,
+/// but the go-libp2p peers that make up the public DHT (Kubo) answer
+/// FIND_NODE with 20-140 KiB replies, which the default rejects outright and
+/// leaves every query unable to reach the close group. A 1 MiB cap accepts
+/// those replies while still bounding the allocation per message.
+const KAD_MAX_PACKET_SIZE: usize = 1024 * 1024;
+
 /// A single Bitswap frame may not exceed this size. Content is chunked into
 /// 256 KiB `UnixFS` blocks, so this is only a sanity bound for hostile peers.
 const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
@@ -121,7 +128,6 @@ pub struct NetworkConfig {
 /// A handle to the running libp2p swarm task.
 #[derive(Clone)]
 pub struct Network {
-    handle: tokio::runtime::Handle,
     commands: mpsc::UnboundedSender<Command>,
     control: Control,
     wants: Arc<Wants>,
@@ -159,7 +165,6 @@ impl Network {
         );
 
         Ok(Self {
-            handle: tokio::runtime::Handle::current(),
             commands,
             control,
             wants,
@@ -195,7 +200,7 @@ impl Network {
         if let Err(error) = self.send(command) {
             warn!(
                 kind = "ipns",
-                error = %error,
+                error = %format!("{error:#}"),
                 "{}",
                 i18n::t("embedded-dht-publish-failed")
             );
@@ -211,7 +216,7 @@ impl Network {
             warn!(
                 %cid,
                 kind = "provider",
-                error = %error,
+                error = %format!("{error:#}"),
                 "{}",
                 i18n::t("embedded-dht-publish-failed")
             );
@@ -290,7 +295,7 @@ impl Network {
                     Some(Err(error)) => {
                         debug!(
                             %cid,
-                            error = %error,
+                            error = %format!("{error:#}"),
                             "{}",
                             i18n::t("embedded-block-peer-failed")
                         );
@@ -423,12 +428,7 @@ impl Network {
     /// Run a future to completion from synchronous code without stalling the
     /// runtime's worker threads (requires the multi-threaded scheduler).
     fn block_on<F: std::future::Future>(&self, future: F) -> Result<F::Output> {
-        let current = tokio::runtime::Handle::try_current()
-            .map_err(|_| anyhow!("embedded IPFS network operations require a Tokio runtime"))?;
-        if current.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread {
-            bail!("embedded IPFS network operations cannot block a current-thread Tokio runtime");
-        }
-        Ok(tokio::task::block_in_place(|| self.handle.block_on(future)))
+        super::block_on(future)
     }
 }
 
@@ -473,6 +473,7 @@ fn build_swarm(
             let peer_id = key.public().to_peer_id();
             let mut kad_config = kad::Config::new(KAD_PROTOCOL);
             kad_config.set_query_timeout(Duration::from_secs(20));
+            kad_config.set_max_packet_size(KAD_MAX_PACKET_SIZE);
             let mut kad =
                 kad::Behaviour::with_config(peer_id, MemoryStore::new(peer_id), kad_config);
             let mode = if dht_server {
@@ -644,6 +645,12 @@ struct SwarmState {
     deferred: Vec<Command>,
     local_peers: Arc<Mutex<Vec<PeerId>>>,
     dht_ready: bool,
+    /// The local store, read to re-announce pinned roots once the node has a
+    /// listen address to put in its provider records.
+    store: Option<Arc<BlockStore>>,
+    /// Whether the pinned roots have been re-announced since a listen address
+    /// became available.
+    pinned_roots_announced: bool,
 }
 
 impl SwarmState {
@@ -800,15 +807,43 @@ impl SwarmState {
         }
     }
 
+    /// Re-announce every pinned root now that the node has a dialable address.
+    ///
+    /// Provider announcements issued before the listener is up (at startup, or
+    /// with `ipfs_swarm_port: 0`) carry no addresses: peers record the provider
+    /// but cannot dial it. One re-announcement on the first listen address
+    /// replaces those records with ones that carry the address.
+    fn announce_pinned_roots(&mut self, swarm: &mut Swarm<Behaviour>) {
+        if self.pinned_roots_announced {
+            return;
+        }
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        self.pinned_roots_announced = true;
+        for root in store.pinned_roots() {
+            let Ok(cid) = root.parse::<Cid>() else {
+                continue;
+            };
+            self.on_command(
+                Command::Provide {
+                    key: cid.hash().to_bytes(),
+                },
+                swarm,
+            );
+        }
+    }
+
     fn on_event(&mut self, event: SwarmEvent<BehaviourEvent>, swarm: &mut Swarm<Behaviour>) {
         match event {
             SwarmEvent::NewListenAddr { address, .. } => {
                 // Announce our listen addresses as provider addresses so other
                 // IPFS peers can dial us back over the DHT.
                 swarm.add_external_address(address);
+                self.announce_pinned_roots(swarm);
             }
             SwarmEvent::ListenerError { error, .. } => {
-                warn!(error = %error, "{}", i18n::t("embedded-listener-error"));
+                warn!(error = %format!("{error:#}"), "{}", i18n::t("embedded-listener-error"));
             }
             SwarmEvent::ConnectionEstablished {
                 peer_id,
@@ -1026,7 +1061,7 @@ impl SwarmState {
                     replicated,
                     needed,
                     attempts = pending.attempts,
-                    error = %error,
+                    error = %format!("{error:#}"),
                     "{}",
                     i18n::t("embedded-dht-retrying")
                 );
@@ -1038,7 +1073,7 @@ impl SwarmState {
             kind = "record",
             replicated,
             needed,
-            error = %error,
+            error = %format!("{error:#}"),
             "{}",
             i18n::t("embedded-dht-publish-failed")
         );
@@ -1056,6 +1091,7 @@ async fn run_swarm(
 ) {
     let mut state = SwarmState {
         local_peers,
+        store: Some(Arc::clone(&store)),
         ..SwarmState::default()
     };
     let serve_slots = Arc::new(Semaphore::new(MAX_INBOUND_SERVES));

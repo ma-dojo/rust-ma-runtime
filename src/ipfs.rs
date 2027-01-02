@@ -233,7 +233,7 @@ pub async fn do_publish_own_document(
                 service = %remote.service.label(),
                 name = %remote.name,
                 cid = %cid,
-                error = %error,
+                error = %format!("{error:#}"),
                 "own DID remote pin replacement failed"
             );
         }
@@ -328,7 +328,7 @@ fn publish_own_document_embedded(
     let key = ipns_key_array(ipns_secret_key.as_slice())?;
     let (cid, pin_result) = publish_did_embedded(node, doc_cbor, key, ipns_publish.lifetime_hours)?;
     if let Err(error) = pin_result {
-        warn!(cid = %cid, error = %error, "embedded DID document pin failed");
+        warn!(cid = %cid, error = %format!("{error:#}"), "embedded DID document pin failed");
     }
     Ok(cid)
 }
@@ -812,7 +812,7 @@ pub async fn open_outbox_for_did(
                     return Ok(outbox);
                 }
                 Ok(Err(e)) => {
-                    warn!(error = %e, to = %target_base, protocol = %protocol, "cached outbox connect failed, falling back to resolver");
+                    warn!(error = %format!("{e:#}"), to = %target_base, protocol = %protocol, "cached outbox connect failed, falling back to resolver");
                 }
                 Err(_elapsed) => {
                     warn!(to = %target_base, protocol = %protocol, "cached outbox connect timed out, falling back to resolver");
@@ -882,7 +882,7 @@ async fn resolve_did_for_outbox(
                                 debug!(
                                     to = %target_base,
                                     attempt = resolved_attempt,
-                                    error = %error,
+                                    error = %format!("{error:#}"),
                                     "DID document resolve failed"
                                 );
                                 last_error = Some(error);
@@ -906,7 +906,7 @@ async fn resolve_did_for_outbox(
                     debug!(
                         to = %target_base,
                         attempt = resolved_attempt,
-                        error = %error,
+                        error = %format!("{error:#}"),
                         "DID document resolve failed"
                     );
                     last_error = Some(error);
@@ -1094,7 +1094,7 @@ async fn handle_did_document_publish(
             did = %document_did.id(),
             old = old_cid.as_deref().unwrap_or(""),
             new = %cid,
-            error = %err,
+            error = %format!("{err:#}"),
             "DID document local pin replacement failed"
         );
     }
@@ -1129,13 +1129,13 @@ async fn handle_did_document_publish(
                                 info!(to = %recipient, cid = %cid, "{}", i18n::t("did-publish-cid-reply-sent"));
                             }
                             Ok(Err(e)) => {
-                                warn!(error = %e, to = %recipient, "ipfs-publish reply send failed");
+                                warn!(error = %format!("{e:#}"), to = %recipient, "ipfs-publish reply send failed");
                             }
                             Err(_) => warn!(to = %recipient, "ipfs-publish reply send timed out"),
                         }
                     }
                     Ok(Err(err)) => {
-                        warn!(error = %err, to = %recipient, "{}", i18n::t("did-publish-resolve-failed"));
+                        warn!(error = %format!("{err:#}"), to = %recipient, "{}", i18n::t("did-publish-resolve-failed"));
                     }
                     Err(_) => {
                         warn!(to = %recipient, "ipfs-publish connect timed out");
@@ -1174,7 +1174,7 @@ async fn replace_owner_remote_pin(
             new = %cid,
             service = %configured_remote.service.label(),
             name = %name,
-            error = %error,
+            error = %format!("{error:#}"),
             "DID remote pin creation failed"
         ),
     }
@@ -1237,13 +1237,13 @@ async fn handle_ipfs_store(
                         info!(to = %recipient, cid = %cid, "{}", i18n::t("ipfs-store-cid-reply-sent"));
                     }
                     Ok(Err(e)) => {
-                        warn!(error = %e, to = %recipient, "ipfs-store reply send failed");
+                        warn!(error = %format!("{e:#}"), to = %recipient, "ipfs-store reply send failed");
                     }
                     Err(_) => warn!(to = %recipient, "ipfs-store reply send timed out"),
                 }
             }
             Err(err) => {
-                warn!(error = %err, to = %recipient, "{}", i18n::t("ipfs-store-resolve-failed"));
+                warn!(error = %format!("{err:#}"), to = %recipient, "{}", i18n::t("ipfs-store-resolve-failed"));
             }
         }
     });

@@ -477,7 +477,7 @@ async fn populate_acl_and_group_caches(
     let m = match manifest {
         Ok(m) => m,
         Err(e) => {
-            warn!(error = %e, "{}", i18n::t("boot-load-manifest-for-acl-cache-failed"));
+            warn!(error = %format!("{e:#}"), "{}", i18n::t("boot-load-manifest-for-acl-cache-failed"));
             return manifest_owners;
         }
     };
@@ -490,7 +490,7 @@ async fn populate_acl_and_group_caches(
                 *acl.write().await = manifest_acl;
             }
             Err(e) => {
-                warn!(cid = %link.cid, error = %e, "{}", i18n::t("boot-root-acl-load-failed"));
+                warn!(cid = %link.cid, error = %format!("{e:#}"), "{}", i18n::t("boot-root-acl-load-failed"));
             }
         }
     }
@@ -505,7 +505,7 @@ async fn populate_acl_and_group_caches(
                 group_entries.push((name.clone(), members));
             }
             Err(e) => {
-                warn!(name = %name, cid = %link.cid, error = %e, "{}", i18n::t("boot-group-load-failed"));
+                warn!(name = %name, cid = %link.cid, error = %format!("{e:#}"), "{}", i18n::t("boot-group-load-failed"));
             }
         }
     }
@@ -529,7 +529,7 @@ async fn populate_acl_and_group_caches(
                 entries.push((cache_key, acl_map));
             }
             Err(e) => {
-                warn!(key = %cache_key, cid = %link.cid, error = %e, "{}", i18n::t("boot-root-acl-load-cache-failed"));
+                warn!(key = %cache_key, cid = %link.cid, error = %format!("{e:#}"), "{}", i18n::t("boot-root-acl-load-cache-failed"));
             }
         }
     }
@@ -589,7 +589,7 @@ async fn resolve_and_seed_owners(
     if resolved_owners != owners_from_config {
         if let Some(ref path) = config.config_path {
             if let Err(e) = status::persist_owners_to_config(path, &resolved_owners) {
-                warn!(error = %e, "{}", i18n::t("boot-reconciled-owners-persist-failed"));
+                warn!(error = %format!("{e:#}"), "{}", i18n::t("boot-reconciled-owners-persist-failed"));
             }
         }
     }
@@ -656,7 +656,7 @@ async fn reconcile_owners_into_manifest(
     let owners_cid = match content::dag_put(&config.kubo_rpc_url, &merged_owners).await {
         Ok(cid) => cid,
         Err(e) => {
-            warn!(error = %e, "failed to publish reconciled owners list at startup");
+            warn!(error = %format!("{e:#}"), "failed to publish reconciled owners list at startup");
             return;
         }
     };
@@ -677,7 +677,7 @@ async fn reconcile_owners_into_manifest(
             info!(cid = %cid, "{}", i18n::t("boot-reconciled-owners-published"));
         }
         Err(e) => {
-            warn!(error = %e, "{}", i18n::t("boot-reconciled-owners-manifest-failed"));
+            warn!(error = %format!("{e:#}"), "{}", i18n::t("boot-reconciled-owners-manifest-failed"));
         }
     }
 }

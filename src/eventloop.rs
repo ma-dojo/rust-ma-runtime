@@ -214,7 +214,7 @@ async fn dispatch_local_plugin_envelope(args: LocalDispatchArgs) {
             warn!(
                 fragment = %target_fragment,
                 from = %local_msg.from,
-                error = %err,
+                error = %format!("{err:#}"),
                 "{}",
                 crate::i18n::t("plugin-envelope-local-dispatch-failed")
             );
@@ -326,7 +326,7 @@ async fn handle_create_request(
                 warn!(
                     fragment = %req.fragment,
                     kind = %req.kind_protocol,
-                    error = %e,
+                    error = %format!("{e:#}"),
                     "{}",
                     crate::i18n::t("ma-create-entity-invalid-behaviour")
                 );
@@ -350,7 +350,7 @@ async fn handle_create_request(
     let runtime_config = public_plugin_config_for_local(ctx.kubo_url, side_effects)
         .await
         .unwrap_or_else(|e| {
-            warn!(error = %e, "ma_create_entity: failed to build public plugin config; continuing with entity-local config only");
+            warn!(error = %format!("{e:#}"), "ma_create_entity: failed to build public plugin config; continuing with entity-local config only");
             std::collections::BTreeMap::new()
         });
 
@@ -411,7 +411,7 @@ async fn finish_create_request(
             let writer = manifest_writer.clone();
             tokio::spawn(async move {
                 if let Err(e) = writer.insert_entity(&fragment, &running_node).await {
-                    warn!(fragment = %fragment, error = %e, "failed to persist new entity to manifest");
+                    warn!(fragment = %fragment, error = %format!("{e:#}"), "failed to persist new entity to manifest");
                 }
             });
         }
@@ -446,7 +446,7 @@ async fn finish_create_request(
         }
         Err(e) => {
             warn!(fragment = %req.fragment, kind = %req.kind_protocol,
-                error = %e, "ma_create_entity: EntityPlugin::load failed");
+                error = %format!("{e:#}"), "ma_create_entity: EntityPlugin::load failed");
         }
     }
 }
@@ -649,7 +649,7 @@ impl EventLoopState {
             .await
             .unwrap_or_else(|_| Err(anyhow::anyhow!("ipfs handler timed out")))
             {
-                warn!(error = %err, from = %message.from, "{}", i18n::t("ipfs-message-rejected"));
+                warn!(error = %format!("{err:#}"), from = %message.from, "{}", i18n::t("ipfs-message-rejected"));
             }
             message.content.zeroize();
             message.signature.zeroize();
@@ -783,7 +783,7 @@ impl EventLoopState {
                 .await
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("inbox handler timed out")))
                 {
-                    warn!(error = %err, from = %message.from, "{}", i18n::t("inbox-message-rejected"));
+                    warn!(error = %format!("{err:#}"), from = %message.from, "{}", i18n::t("inbox-message-rejected"));
                 }
                 message.content.zeroize();
                 message.signature.zeroize();
@@ -915,7 +915,7 @@ impl EventLoopState {
         let recipient = match Did::try_from(env.to.as_str()) {
             Ok(d) => d,
             Err(e) => {
-                warn!(fragment = %fragment, to = %env.to, error = %e, "{}", i18n::t("plugin-envelope-recipient-invalid"));
+                warn!(fragment = %fragment, to = %env.to, error = %format!("{e:#}"), "{}", i18n::t("plugin-envelope-recipient-invalid"));
                 return;
             }
         };
@@ -941,7 +941,7 @@ impl EventLoopState {
         let msg = match message {
             Ok(m) => m,
             Err(e) => {
-                warn!(fragment = %fragment, error = %e, "{}", i18n::t("plugin-envelope-build-failed"));
+                warn!(fragment = %fragment, error = %format!("{e:#}"), "{}", i18n::t("plugin-envelope-build-failed"));
                 return;
             }
         };
@@ -991,11 +991,11 @@ impl EventLoopState {
             match outbox_result {
                 Ok(mut outbox) => {
                     if let Err(e) = outbox.send(&msg).await {
-                        warn!(fragment = %fragment, to = %env.to, error = %e, "{}", i18n::t("bootstrap-envelope-delivery-failed"));
+                        warn!(fragment = %fragment, to = %env.to, error = %format!("{e:#}"), "{}", i18n::t("bootstrap-envelope-delivery-failed"));
                     }
                 }
                 Err(e) => {
-                    debug!(fragment = %fragment, to = %env.to, error = %e, "{}", i18n::t("bootstrap-envelope-open-failed"));
+                    debug!(fragment = %fragment, to = %env.to, error = %format!("{e:#}"), "{}", i18n::t("bootstrap-envelope-open-failed"));
                 }
             }
         });
@@ -1008,7 +1008,7 @@ impl EventLoopState {
     /// running.
     async fn handle_shutdown(&mut self, signal: std::io::Result<()>) -> bool {
         if let Err(err) = signal {
-            error!(error = %err, "{}", i18n::t("ctrlc-handler-failed"));
+            error!(error = %format!("{err:#}"), "{}", i18n::t("ctrlc-handler-failed"));
         }
         // Abandon any in-flight CRUD request before persisting entity state: a
         // concurrent manifest write would otherwise race the shutdown save.
@@ -1040,7 +1040,7 @@ impl EventLoopState {
                     info!(cid = %new_cid, "{}", i18n::t("entity-states-saved"));
                 }
                 Err(e) => {
-                    error!(error = %e, "{}", i18n::t("bootstrap-entity-state-save-failed"));
+                    error!(error = %format!("{e:#}"), "{}", i18n::t("bootstrap-entity-state-save-failed"));
                     error!("{}", i18n::t("bootstrap-entity-state-shutdown-aborted"));
                     return false;
                 }
@@ -1051,7 +1051,7 @@ impl EventLoopState {
         {
             let mut config = self.shared_config.write().await;
             if let Err(err) = crate::startup::persist_root_cid(&mut config, &latest_root_cid) {
-                error!(root_cid = %latest_root_cid, error = %err, "{}", i18n::t("bootstrap-root-cid-shutdown-persist-failed"));
+                error!(root_cid = %latest_root_cid, error = %format!("{err:#}"), "{}", i18n::t("bootstrap-root-cid-shutdown-persist-failed"));
             }
         }
         match tokio::time::timeout(

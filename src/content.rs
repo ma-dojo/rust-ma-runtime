@@ -87,6 +87,9 @@ pub fn install_backend_from_config(config: &Config) -> Result<()> {
         EmbeddedNode::open(&dir, limits)
             .with_context(|| format!("opening embedded content node at {}", dir.display()))?,
     );
+    if let Some(url) = gateway_url_from_config(config) {
+        node.set_gateway_url(&url);
+    }
     tracing::debug!(
         dir = %node.root().display(),
         dht_server = node.limits().dht_server,
@@ -95,6 +98,31 @@ pub fn install_backend_from_config(config: &Config) -> Result<()> {
         "content backend: embedded"
     );
     install_embedded(node)
+}
+
+/// The HTTP gateway used to fetch blocks that no IPFS peer provides.
+///
+/// `ipfs_gateway_url` in `config.extra` overrides the bundled gateway from
+/// ma-core (`DEFAULT_IPFS_GATEWAY_URL`). Set it to an empty string, `none` or
+/// `off` to disable the fallback.
+fn gateway_url_from_config(config: &Config) -> Option<String> {
+    let configured = config
+        .extra
+        .get("ipfs_gateway_url")
+        .and_then(serde_yaml::Value::as_str)
+        .map(str::trim);
+    let url = match configured {
+        Some(value)
+            if value.is_empty()
+                || value.eq_ignore_ascii_case("none")
+                || value.eq_ignore_ascii_case("off") =>
+        {
+            return None;
+        }
+        Some(value) => value,
+        None => ma_core::constants::DEFAULT_IPFS_GATEWAY_URL,
+    };
+    Some(url.trim_end_matches('/').to_string())
 }
 
 /// Public IPFS bootstrap peers (`_dnsaddr.bootstrap.libp2p.io`), used when
@@ -395,6 +423,41 @@ impl IpnsPathResolver for DidResolver {
                 Ok(format!("/ipfs/{cid}"))
             }
             ResolverInner::Kubo(kubo) => kubo.resolve_ipns_path(path).await,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::gateway_url_from_config;
+    use ma_core::Config;
+
+    #[test]
+    fn gateway_url_defaults_to_the_bundled_gateway() {
+        let config = Config::from_yaml_str("slug: sky\n").unwrap();
+        assert_eq!(
+            gateway_url_from_config(&config).as_deref(),
+            Some(ma_core::constants::DEFAULT_IPFS_GATEWAY_URL)
+        );
+    }
+
+    #[test]
+    fn gateway_url_can_be_overridden_and_disabled() {
+        let config =
+            Config::from_yaml_str("slug: sky\nipfs_gateway_url: https://gw.example/\n").unwrap();
+        assert_eq!(
+            gateway_url_from_config(&config).as_deref(),
+            Some("https://gw.example")
+        );
+
+        for value in ["", "none", "off", "OFF"] {
+            let config =
+                Config::from_yaml_str(&format!("slug: sky\nipfs_gateway_url: \"{value}\"\n"))
+                    .unwrap();
+            assert!(
+                gateway_url_from_config(&config).is_none(),
+                "{value:?} must disable the gateway"
+            );
         }
     }
 }

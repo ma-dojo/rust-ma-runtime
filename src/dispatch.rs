@@ -98,7 +98,7 @@ async fn apply_behaviour_request(req: SetBehaviourRequest, ctx: &DispatchCtx) ->
             }
             Ok(None) => {}
             Err(e) => {
-                warn!(fragment = %req.fragment, timeout_ms = reload_shutdown_timeout.as_millis(), error = %e, "ma_set_behaviour: failed to persist current state before reload; proceeding with replacement");
+                warn!(fragment = %req.fragment, timeout_ms = reload_shutdown_timeout.as_millis(), error = %format!("{e:#}"), "ma_set_behaviour: failed to persist current state before reload; proceeding with replacement");
             }
         }
     }
@@ -119,7 +119,7 @@ async fn apply_behaviour_request(req: SetBehaviourRequest, ctx: &DispatchCtx) ->
         (s.endpoint_id.clone(), s.started_at)
     };
     let runtime_config = public_plugin_config(ctx).await.unwrap_or_else(|e| {
-        warn!(error = %e, "ma_set_behaviour: failed to build public plugin config; continuing with entity-local config only");
+        warn!(error = %format!("{e:#}"), "ma_set_behaviour: failed to build public plugin config; continuing with entity-local config only");
         std::collections::BTreeMap::new()
     });
     let (plugin, lifecycle) =
@@ -152,7 +152,7 @@ async fn apply_behaviour_request(req: SetBehaviourRequest, ctx: &DispatchCtx) ->
             .set_entity_state(&req.fragment, &state_cid)
             .await
         {
-            warn!(fragment = %req.fragment, cid = %state_cid, error = %e, "ma_set_behaviour: failed to persist reloaded entity state");
+            warn!(fragment = %req.fragment, cid = %state_cid, error = %format!("{e:#}"), "ma_set_behaviour: failed to persist reloaded entity state");
         }
     }
     ctx.entity_registry
@@ -186,7 +186,7 @@ pub async fn dispatch_actor_message(message: &ma_core::Message, ctx: &DispatchCt
             warn!(
                 from = %message.from,
                 to = %message.to,
-                error = %err,
+                error = %format!("{err:#}"),
                 "dropping malformed actor message"
             );
             return Ok(());
@@ -221,7 +221,7 @@ pub async fn dispatch_actor_message(message: &ma_core::Message, ctx: &DispatchCt
                     warn!(
                         fragment = %fragment,
                         from = %message.from,
-                        error = %err,
+                        error = %format!("{err:#}"),
                         "entity dispatch failed (no reply sent)"
                     );
                 }
@@ -418,7 +418,7 @@ async fn create_entity_from_request(
         (s.endpoint_id.clone(), s.started_at)
     };
     let runtime_config = public_plugin_config(ctx).await.unwrap_or_else(|e| {
-        warn!(error = %e, "ma_create_entity: failed to build public plugin config; continuing with entity-local config only");
+        warn!(error = %format!("{e:#}"), "ma_create_entity: failed to build public plugin config; continuing with entity-local config only");
         std::collections::BTreeMap::new()
     });
 
@@ -446,7 +446,7 @@ async fn create_entity_from_request(
         }
         Err(e) => {
             warn!(fragment = %req.fragment, kind = %req.kind_protocol,
-                error = %e, "ma_create_entity: EntityPlugin::load failed");
+                error = %format!("{e:#}"), "ma_create_entity: EntityPlugin::load failed");
             Ok(())
         }
     }
@@ -480,7 +480,7 @@ async fn finish_created_entity(
     let writer = ctx.manifest_writer.clone();
     tokio::spawn(async move {
         if let Err(e) = writer.insert_entity(&fragment, &running_node).await {
-            warn!(fragment = %fragment, error = %e, "failed to persist new entity to manifest");
+            warn!(fragment = %fragment, error = %format!("{e:#}"), "failed to persist new entity to manifest");
         }
     });
     Ok(())
@@ -622,7 +622,7 @@ async fn dispatch_entity_message(
         warn!(
             fragment = %entity.fragment,
             from = %message.from,
-            error = %e,
+            error = %format!("{e:#}"),
             "plugin execution failed"
         );
         anyhow!("entity '{}' plugin execution failed", entity.fragment)
@@ -714,13 +714,13 @@ fn send_reply_typed(
         match outbox_result {
             Ok(mut outbox) => {
                 if let Err(err) = outbox.send(&reply).await {
-                    warn!(error = %err, to = %from, "reply send failed");
+                    warn!(error = %format!("{err:#}"), to = %from, "reply send failed");
                 } else {
                     debug!(to = %from, reply_to = %msg_id, "{}", crate::i18n::t("reply-sent"));
                 }
             }
             Err(err) => {
-                debug!(error = %err, to = %from, "reply delivery failed");
+                debug!(error = %format!("{err:#}"), to = %from, "reply delivery failed");
             }
         }
     });

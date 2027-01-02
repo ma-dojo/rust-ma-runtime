@@ -83,7 +83,12 @@ A minimal status HTTP server runs on `127.0.0.1:5003` (configurable).
   blocks reachable from this node's own pins only (never cached foreign
   blocks), capped at 4 MiB per block and 64 concurrent inbound streams. Every
   pinned root (and the IPNS target CID) is announced to the DHT as a provider
-  record, with retries while it looks transient. IPNS records are replicated to
+  record, with retries while it looks transient; the pinned roots are
+  re-announced once on the first listen address, because a provider record
+  published before the listener is up carries no dialable address. A block
+  that neither the local store nor any IPFS peer provides is fetched over an
+  HTTP gateway (`ipfs_gateway_url`, default the bundled ma-core gateway) and
+  verified against its CID before it is cached. IPNS records are replicated to
   the DHT (quorum 3). The DHT runs in **client mode by default**
   (`ipfs_dht_mode: client`): it publishes its own records/providers and
   queries others, but does not answer inbound DHT queries or store third-party
@@ -328,6 +333,7 @@ These live in `config.extra` (plain YAML keys in `ma.yaml`):
 | `ipfs_dht_mode` | string | `client` | `client` or `server` |
 | `ipfs_bootstrap_peers` | list of multiaddrs | none | Extra peers to dial and use for DHT bootstrapping, added to the public `bootstrap.libp2p.io` peers; `[]` adds none (the public peers remain) |
 | `ipfs_swarm_port` | u16 | `0` (dial-only) | TCP port to listen on for IPFS peers, e.g. `4011` (avoid Kubo's `4001`) |
+| `ipfs_gateway_url` | string | bundled ma-core gateway (`DEFAULT_IPFS_GATEWAY_URL`) | HTTP gateway consulted for a block that neither the local store nor any IPFS peer provides; empty, `none` or `off` disables the fallback |
 | `pin_remote_file` | string | `$XDG_CONFIG_HOME/ma/pin.yaml` | Pointer to the shared remote pinning config file; relative paths resolve against the directory holding `ma.yaml` |
 
 All remote pinning settings (`pin_remote`, `pin_remote_service`,

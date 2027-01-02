@@ -33,6 +33,8 @@ const IPNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long publishing waits for a prior sequence number on IPFS before giving
 /// up and starting from zero.
 const IPNS_SEQUENCE_LOOKUP_TIMEOUT: Duration = Duration::from_secs(6);
+/// How long a gateway fallback fetch for one block may take.
+const GATEWAY_TIMEOUT: Duration = Duration::from_secs(20);
 use network::Network;
 pub use network::NetworkConfig;
 use store::{BlockStore, CODEC_DAG_CBOR};
@@ -48,6 +50,17 @@ pub fn value_to_cid(value: &str) -> String {
 
 fn parse_cid(cid: &str) -> Result<Cid> {
     Cid::try_from(cid).with_context(|| format!("invalid CID {cid:?}"))
+}
+
+/// Run a future to completion from synchronous code without stalling the
+/// runtime's worker threads (requires the multi-threaded scheduler).
+pub(super) fn block_on<F: std::future::Future>(future: F) -> Result<F::Output> {
+    let current = tokio::runtime::Handle::try_current()
+        .map_err(|_| anyhow!("embedded IPFS network operations require a Tokio runtime"))?;
+    if current.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread {
+        bail!("embedded IPFS network operations cannot block a current-thread Tokio runtime");
+    }
+    Ok(tokio::task::block_in_place(|| current.block_on(future)))
 }
 
 #[cfg(test)]
@@ -68,6 +81,7 @@ pub fn temp_root(label: &str) -> PathBuf {
 pub struct EmbeddedNode {
     store: Arc<BlockStore>,
     network: OnceLock<Network>,
+    gateway_url: OnceLock<String>,
 }
 
 impl EmbeddedNode {
@@ -77,7 +91,21 @@ impl EmbeddedNode {
         Ok(Self {
             store: Arc::new(BlockStore::open(root, limits)?),
             network: OnceLock::new(),
+            gateway_url: OnceLock::new(),
         })
+    }
+
+    /// Configure the HTTP gateway used for blocks no IPFS peer provides.
+    ///
+    /// The gateway is only consulted when both the local store and the libp2p
+    /// network fail. Fetched bytes are verified against the CID before they are
+    /// cached, so a gateway cannot inject content under another CID.
+    pub fn set_gateway_url(&self, url: &str) {
+        let url = url.trim().trim_end_matches('/');
+        if url.is_empty() {
+            return;
+        }
+        let _ = self.gateway_url.set(url.to_string());
     }
 
     /// Start the libp2p network layer: blocks and IPNS records missing from the
@@ -153,13 +181,29 @@ impl EmbeddedNode {
         match self.store.get_block(cid) {
             Ok(bytes) => Ok(bytes),
             Err(local_miss) => {
-                let Some(network) = self.network.get() else {
-                    return Err(local_miss);
+                let network_error = match self.network.get() {
+                    Some(network) => match network.fetch_block_blocking(cid) {
+                        Ok(bytes) => {
+                            self.store.put_fetched_block(cid, &bytes)?;
+                            debug!(
+                                %cid,
+                                bytes = bytes.len(),
+                                "{}",
+                                i18n::t("embedded-block-fetched")
+                            );
+                            return Ok(bytes);
+                        }
+                        Err(error) => error.context(format!("fetching {cid} over IPFS")),
+                    },
+                    None => local_miss,
                 };
-                let bytes = network
-                    .fetch_block_blocking(cid)
-                    .with_context(|| format!("fetching {cid} over IPFS"))?;
-                self.store.put_fetched_block(cid, &bytes)?;
+                let Some(gateway) = self.gateway_url.get() else {
+                    return Err(network_error);
+                };
+                let bytes = self
+                    .fetch_block_from_gateway(gateway, cid)
+                    .with_context(|| format!("fetching {cid} from gateway {gateway}"))
+                    .with_context(|| format!("{network_error:#}"))?;
                 debug!(
                     %cid,
                     bytes = bytes.len(),
@@ -169,6 +213,36 @@ impl EmbeddedNode {
                 Ok(bytes)
             }
         }
+    }
+
+    /// Fetch one block from the configured HTTP gateway and cache it.
+    ///
+    /// Gateways serve raw blocks with `?format=raw`; the bytes are verified by
+    /// [`BlockStore::put_fetched_block`] before being stored.
+    fn fetch_block_from_gateway(&self, gateway: &str, cid: &Cid) -> Result<Vec<u8>> {
+        let url = format!("{gateway}/ipfs/{cid}?format=raw");
+        let bytes = block_on(async move {
+            let client = reqwest::Client::builder()
+                .timeout(GATEWAY_TIMEOUT)
+                .build()
+                .context("building the gateway HTTP client")?;
+            let response = client
+                .get(&url)
+                .send()
+                .await
+                .with_context(|| format!("requesting {url}"))?;
+            let status = response.status();
+            if !status.is_success() {
+                bail!("gateway returned HTTP {status} for {cid}");
+            }
+            response
+                .bytes()
+                .await
+                .map(|bytes| bytes.to_vec())
+                .context("reading the gateway response")
+        })??;
+        self.store.put_fetched_block(cid, &bytes)?;
+        Ok(bytes)
     }
 
     /// Fetch a `dag-cbor` block and deserialise it directly from DAG-CBOR
@@ -783,6 +857,71 @@ mod tests {
         assert_eq!(node.store.gc().unwrap(), 0);
         assert_eq!(node.cat_bytes(&cid).unwrap(), data);
         let _ = fs::remove_dir_all(root);
+    }
+
+    /// A tiny HTTP gateway serving one raw block, enough to prove the fallback
+    /// path fetches and verifies a block no IPFS peer provides.
+    async fn spawn_gateway(cid: &str, body: Vec<u8>) -> String {
+        use axum::extract::Path as AxumPath;
+        use axum::routing::get;
+
+        let wanted = cid.to_string();
+        let app = axum::Router::new().route(
+            "/ipfs/{cid}",
+            get(move |AxumPath(requested): AxumPath<String>| {
+                let wanted = wanted.clone();
+                let body = body.clone();
+                async move {
+                    if requested == wanted {
+                        (axum::http::StatusCode::OK, body)
+                    } else {
+                        (axum::http::StatusCode::NOT_FOUND, Vec::new())
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn gateway_fetches_a_block_no_peer_provides() {
+        let source = open_node(&temp_root("gateway-source"));
+        let cid = source
+            .dag_put(&serde_json::json!({"from": "gateway"}))
+            .unwrap();
+        let parsed = parse_cid(&cid).unwrap();
+        let bytes = source.store.get_block(&parsed).unwrap();
+        let gateway = spawn_gateway(&cid, bytes.clone()).await;
+
+        let target = open_node(&temp_root("gateway-target"));
+        target.set_gateway_url(&gateway);
+
+        assert_eq!(target.read_block(&cid).unwrap(), bytes);
+        // The fetched block is cached, so it is served locally from now on.
+        assert!(target.store.has_block(&parsed));
+        assert_eq!(target.read_block(&cid).unwrap(), bytes);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn gateway_bytes_that_do_not_match_the_cid_are_refused() {
+        let source = open_node(&temp_root("gateway-bad-source"));
+        let cid = source
+            .dag_put(&serde_json::json!({"expected": true}))
+            .unwrap();
+        let gateway = spawn_gateway(&cid, b"not the block".to_vec()).await;
+
+        let target = open_node(&temp_root("gateway-bad-target"));
+        target.set_gateway_url(&gateway);
+
+        let err = target.read_block(&cid).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("does not match the CID"), "{msg}");
+        assert!(!target.store.has_block(&parse_cid(&cid).unwrap()));
     }
 
     fn block_stats(root: &Path) -> (usize, u64) {

@@ -1291,7 +1291,7 @@ pub(super) fn run_wasm_thread(
                         reply.send(Err(anyhow!("on_signal(:shutdown) failed: {e}")))
                     }
                     Err(e) => {
-                        warn!(fragment = %cfg.fragment, error = %e, "on_signal(:shutdown) failed during graceful shutdown; continuing with queued pending state only");
+                        warn!(fragment = %cfg.fragment, error = %format!("{e:#}"), "on_signal(:shutdown) failed during graceful shutdown; continuing with queued pending state only");
                         reply.send(Ok(pending))
                     }
                 };
@@ -1337,7 +1337,7 @@ pub(super) fn run_native_thread(
                         reply.send(Err(anyhow!("native on_signal(:shutdown) failed: {e}")))
                     }
                     Err(e) => {
-                        warn!(error = %e, "native on_signal(:shutdown) failed during graceful shutdown; continuing with queued pending state only");
+                        warn!(error = %format!("{e:#}"), "native on_signal(:shutdown) failed during graceful shutdown; continuing with queued pending state only");
                         reply.send(Ok(pending))
                     }
                 };

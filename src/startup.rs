@@ -39,7 +39,7 @@ pub async fn materialise_plugin_envelope_queue_capacity(
         tracing::warn!(
             old = %root_cid,
             new = %new_root_cid,
-            error = %error,
+            error = %format!("{error:#}"),
             "{}",
             crate::i18n::t("manifest-pin-update-failed")
         );

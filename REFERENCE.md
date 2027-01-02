@@ -1090,7 +1090,42 @@ checklist using ordinary `ipfs` commands — is
   live in `src/embedded/limits.rs`.
 - `ipfs_backend: kubo` delegates every content operation to Kubo's JSON RPC
   (`/api/v0/…`) and is deprecated.
+- A block that neither the local store nor any IPFS peer provides is fetched
+  over an HTTP gateway and verified against its CID before it is cached:
+  `ipfs_gateway_url` overrides the bundled gateway
+  (`ma_core::constants::DEFAULT_IPFS_GATEWAY_URL`); empty, `none` or `off`
+  disables the fallback.
+- Pinned roots are re-announced as provider records once the node has a listen
+  address, because an announcement made before the listener is up carries no
+  dialable address.
 - Remote pinning is specified separately: [Remote pinning](#remote-pinning).
+
+### Seed node
+
+A runtime on a publicly reachable host with a known IP or DNS name can act as a
+seed for the other runtimes on the IPFS layer:
+
+```yaml
+ipfs_dht_mode: server     # answer inbound DHT queries and store third-party records
+ipfs_swarm_port: 4011     # listen; 0 (the default) is dial-only and announces no address
+```
+
+The seed's libp2p PeerId is derived from its `ipns_secret_key`, so it equals its
+`did:ma` name (the startup log line `local_peer_id=12D3KooW…`). Other runtimes
+add it to `ipfs_bootstrap_peers`, on top of the public `bootstrap.libp2p.io`
+peers:
+
+```yaml
+ipfs_bootstrap_peers:
+  - /dns4/seed.example.org/tcp/4011/p2p/12D3KooW…
+```
+
+A seed answers DHT queries, stores records published by others, and announces
+its own pinned content with its public address, so peers can fetch that content
+over Bitswap directly. It does not make NAT'd runtimes dialable (there is no
+relay reservation), and it serves only content it pins itself: it is not a
+mirror of other runtimes' DID documents or manifests. An IPNS record still lands
+on the K closest peers to its name, not necessarily on the seed.
 
 ---
 

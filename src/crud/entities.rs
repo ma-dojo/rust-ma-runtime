@@ -265,7 +265,7 @@ async fn handle_entity_upsert(
     if let Err(error) = routing {
         tracing::warn!(
             name = %name,
-            error = %error,
+            error = %format!("{error:#}"),
             "{}",
             crate::i18n::t("routing-prefix-invalid")
         );
@@ -279,7 +279,7 @@ async fn handle_entity_upsert(
     if let Err(error) = boot_phase {
         tracing::warn!(
             name = %name,
-            error = %error,
+            error = %format!("{error:#}"),
             "{}",
             crate::i18n::t("boot-phase-invalid")
         );

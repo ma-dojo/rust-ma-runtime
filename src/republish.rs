@@ -54,7 +54,7 @@ pub fn spawn_periodic_did_publish(context: PeriodicDidPublishContext) {
                 if let Err(err) = crate::startup::persist_root_cid(&mut config, &latest_root_cid) {
                     warn!(
                         root_cid = %latest_root_cid,
-                        error = %err,
+                        error = %format!("{err:#}"),
                         "{}",
                         crate::i18n::t("root-cid-persist-failed")
                     );
@@ -102,7 +102,7 @@ async fn pin_runtime_root(context: &PeriodicDidPublishContext, latest_root_cid: 
     {
         Ok(Ok(())) => {}
         Ok(Err(error)) => {
-            warn!(runtime_cid = %latest_root_cid, error = %error, "{}", crate::i18n::t("bootstrap-root-pin-replacement-failed"));
+            warn!(runtime_cid = %latest_root_cid, error = %format!("{error:#}"), "{}", crate::i18n::t("bootstrap-root-pin-replacement-failed"));
         }
         Err(_) => {
             warn!(runtime_cid = %latest_root_cid, "{}", crate::i18n::t("bootstrap-root-pin-replacement-failed"));
@@ -117,7 +117,7 @@ fn build_did_publish_payload(
     let runtime_cid = match Cid::try_from(latest_root_cid) {
         Ok(cid) => cid,
         Err(err) => {
-            warn!(cid = %latest_root_cid, error = %err, "{}", crate::i18n::t("boot-root-cid-usage-invalid"));
+            warn!(cid = %latest_root_cid, error = %format!("{err:#}"), "{}", crate::i18n::t("boot-root-cid-usage-invalid"));
             return None;
         }
     };
