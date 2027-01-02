@@ -54,7 +54,7 @@ fn parse_cid(cid: &str) -> Result<Cid> {
 
 /// Run a future to completion from synchronous code without stalling the
 /// runtime's worker threads (requires the multi-threaded scheduler).
-pub(super) fn block_on<F: std::future::Future>(future: F) -> Result<F::Output> {
+pub fn block_on<F: std::future::Future>(future: F) -> Result<F::Output> {
     let current = tokio::runtime::Handle::try_current()
         .map_err(|_| anyhow!("embedded IPFS network operations require a Tokio runtime"))?;
     if current.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread {
@@ -861,6 +861,7 @@ mod tests {
 
     /// A tiny HTTP gateway serving one raw block, enough to prove the fallback
     /// path fetches and verifies a block no IPFS peer provides.
+    #[allow(clippy::literal_string_with_formatting_args)] // axum path syntax, not a format string
     async fn spawn_gateway(cid: &str, body: Vec<u8>) -> String {
         use axum::extract::Path as AxumPath;
         use axum::routing::get;

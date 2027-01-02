@@ -54,7 +54,7 @@ const IDENTIFY_PROTOCOL: &str = "/ipfs/id/1.0.0";
 
 /// Largest Kademlia packet this node accepts. `libp2p-kad` defaults to 16 KiB,
 /// but the go-libp2p peers that make up the public DHT (Kubo) answer
-/// FIND_NODE with 20-140 KiB replies, which the default rejects outright and
+/// `FIND_NODE` with 20-140 KiB replies, which the default rejects outright and
 /// leaves every query unable to reach the close group. A 1 MiB cap accepts
 /// those replies while still bounding the allocation per message.
 const KAD_MAX_PACKET_SIZE: usize = 1024 * 1024;
@@ -177,7 +177,7 @@ impl Network {
     /// Fetch a block from IPFS peers. Blocks the calling thread, so it is only
     /// usable from inside a multi-threaded Tokio runtime.
     pub fn fetch_block_blocking(&self, cid: &Cid) -> Result<Vec<u8>> {
-        self.block_on(self.fetch_block(cid))?
+        super::block_on(self.fetch_block(cid))?
     }
 
     /// Look up every IPNS record for `name_bytes` in the DHT, up to `timeout`.
@@ -187,7 +187,7 @@ impl Network {
         name_bytes: &[u8],
         timeout: Duration,
     ) -> Result<Vec<Vec<u8>>> {
-        self.block_on(self.ipns_records(name_bytes, timeout))?
+        super::block_on(self.ipns_records(name_bytes, timeout))?
     }
 
     /// Replicate an IPNS record to the DHT. Best effort: failures are logged
@@ -423,12 +423,6 @@ impl Network {
         self.commands
             .send(command)
             .map_err(|_| anyhow!("the embedded IPFS network task has stopped"))
-    }
-
-    /// Run a future to completion from synchronous code without stalling the
-    /// runtime's worker threads (requires the multi-threaded scheduler).
-    fn block_on<F: std::future::Future>(&self, future: F) -> Result<F::Output> {
-        super::block_on(future)
     }
 }
 
