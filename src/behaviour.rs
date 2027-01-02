@@ -16,7 +16,7 @@
 
 use anyhow::{anyhow, Context, Result};
 
-use crate::kubo::{cat_bytes, dag_resolve};
+use crate::content::{cat_bytes, dag_resolve};
 
 /// Fetch `EntityNode.behaviour`'s content as raw bytes — a single, flat
 /// fetch, no scanning, no recursion. Used by `EntityPlugin::load` to

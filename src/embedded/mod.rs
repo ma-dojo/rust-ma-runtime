@@ -9,6 +9,7 @@
 
 pub mod ipld;
 pub mod ipns;
+pub mod limits;
 mod store;
 pub mod unixfs;
 
@@ -19,6 +20,7 @@ use cid::Cid;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
+pub use limits::Limits;
 use store::{BlockStore, CODEC_DAG_CBOR};
 
 /// An embedded, in-process content node rooted at a directory.
@@ -30,16 +32,33 @@ pub struct EmbeddedNode {
 // backends can sit behind one trait without changing call sites.
 #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
 impl EmbeddedNode {
-    /// Open (or create) a node rooted at `root`.
+    /// Open (or create) a node rooted at `root` with the default [`Limits`].
+    #[allow(dead_code)] // used by tests and the embedded network layer
     pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
+        Self::open_with_limits(root, Limits::default())
+    }
+
+    /// Open (or create) a node rooted at `root` with explicit [`Limits`].
+    pub fn open_with_limits(root: impl Into<PathBuf>, limits: Limits) -> Result<Self> {
         Ok(Self {
-            store: BlockStore::open(root)?,
+            store: BlockStore::open_with_limits(root, limits)?,
         })
     }
 
     /// Directory holding blocks, pins and IPNS records.
     pub fn root(&self) -> &Path {
         self.store.root()
+    }
+
+    /// The limits this node enforces.
+    pub const fn limits(&self) -> &Limits {
+        self.store.limits()
+    }
+
+    /// Whether `cid` may be served to a remote peer.
+    #[allow(dead_code)] // enforced by the embedded network layer
+    pub fn is_servable(&self, cid: &str) -> bool {
+        Cid::try_from(cid).is_ok_and(|cid| self.store.is_servable(&cid))
     }
 
     /// Store a serialisable value as a canonical `dag-cbor` block.
@@ -53,6 +72,25 @@ impl EmbeddedNode {
         let bytes = serde_ipld_dagcbor::to_vec(&ipld)
             .map_err(|e| anyhow!("failed to encode DAG-CBOR: {e}"))?;
         self.store.put_block(&bytes, CODEC_DAG_CBOR)
+    }
+
+    /// Store already-encoded DAG-CBOR bytes as a block (Kubo's `dag/put` with
+    /// `input-codec=dag-cbor`). Used for signed DID documents, whose bytes must
+    /// stay untouched so their proof keeps verifying.
+    pub async fn dag_put_cbor(&self, bytes: &[u8]) -> Result<String> {
+        self.store.put_block(bytes, CODEC_DAG_CBOR)
+    }
+
+    /// Fetch a `dag-cbor` block and deserialise it directly from DAG-CBOR
+    /// (Kubo's `dag/get` with `output-codec=dag-cbor`), preserving IPLD links.
+    pub async fn dag_get_cbor<T: DeserializeOwned>(&self, cid: &str) -> Result<T> {
+        let parsed = Cid::try_from(cid).with_context(|| format!("invalid CID {cid:?}"))?;
+        let bytes = self
+            .store
+            .get_block(&parsed)
+            .with_context(|| format!("fetching {cid}"))?;
+        serde_ipld_dagcbor::from_slice::<T>(&bytes)
+            .map_err(|e| anyhow!("failed to decode DAG-CBOR block {cid}: {e}"))
     }
 
     /// Fetch a `dag-cbor` block and deserialise it from its `dag-json` shape.
@@ -92,11 +130,13 @@ impl EmbeddedNode {
         self.store.pin_update(old, new)
     }
 
+    #[allow(dead_code)] // exposed for GC wiring and tests
     pub fn pins(&self) -> Vec<String> {
         self.store.pins()
     }
 
     /// Garbage-collect blocks not reachable from any pinned root.
+    #[allow(dead_code)] // exposed for quota management and tests
     pub fn gc(&self) -> Result<usize> {
         self.store.gc()
     }
@@ -175,6 +215,7 @@ impl EmbeddedNode {
     }
 
     /// The locally stored IPNS record sequence for `name`, if any.
+    #[allow(dead_code)] // used to continue sequences across publishers
     pub fn local_ipns_sequence(&self, name: &str) -> Result<Option<u64>> {
         let name_bytes = ipns::ipns_name_bytes(name)?;
         self.store.local_ipns_sequence(&name_bytes)
@@ -330,5 +371,61 @@ mod tests {
             node.resolve_path(&format!("/ipns/{name}")).await.unwrap(),
             cid
         );
+    }
+
+    #[test]
+    fn dht_server_is_opt_in_and_serve_policy_is_pinned_only() {
+        let limits = Limits::default();
+        assert!(!limits.dht_server);
+        assert!(limits.serve_pinned_only);
+    }
+
+    #[tokio::test]
+    async fn serve_policy_serves_only_pinned_content() {
+        let root = temp_root("serve");
+        let node = EmbeddedNode::open(&root).unwrap();
+        let cid = node.dag_put(&serde_json::json!({"v": 1})).await.unwrap();
+        assert!(!node.is_servable(&cid));
+        node.pin_add(&cid).await.unwrap();
+        assert!(node.is_servable(&cid));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn store_quota_reclaims_unpinned_blocks() {
+        let root = temp_root("quota-reclaim");
+        let limits = Limits {
+            max_store_bytes: 80,
+            ..Limits::default()
+        };
+        let node = EmbeddedNode::open_with_limits(&root, limits).unwrap();
+        let pinned = node.dag_put(&serde_json::json!({"v": 0})).await.unwrap();
+        node.pin_add(&pinned).await.unwrap();
+
+        let first = node
+            .add_bytes(vec![1u8; 32], false)
+            .await
+            .expect("first unpinned block fits");
+        let second = node
+            .add_bytes(vec![2u8; 32], false)
+            .await
+            .expect("quota gc frees the first unpinned block");
+        assert!(node.dag_get::<serde_json::Value>(&pinned).await.is_ok());
+        assert!(node.cat_bytes(&first).await.is_err());
+        assert_eq!(node.cat_bytes(&second).await.unwrap(), vec![2u8; 32]);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn store_quota_refuses_when_pinned_content_fills_it() {
+        let root = temp_root("quota-full");
+        let limits = Limits {
+            max_store_bytes: 20,
+            ..Limits::default()
+        };
+        let node = EmbeddedNode::open_with_limits(&root, limits).unwrap();
+        let err = node.add_bytes(vec![1u8; 32], false).await.unwrap_err();
+        assert!(err.to_string().contains("block store is full"), "{err}");
+        let _ = fs::remove_dir_all(root);
     }
 }

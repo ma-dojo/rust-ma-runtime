@@ -211,6 +211,9 @@ pub async fn do_publish_own_document(
     let document = Document::decode(&doc_cbor).context("decode own DID document")?;
     document.validate().context("validate own DID document")?;
     document.verify().context("verify own DID document proof")?;
+    if let Some(node) = crate::content::embedded() {
+        return publish_document_embedded(node, &doc_cbor, &ipns_secret_key, ipns_publish).await;
+    }
     let publisher = IpfsDidPublisher::new(&kubo_url)?;
     publisher.wait_until_ready(10).await?;
 
@@ -251,7 +254,7 @@ pub async fn do_publish_own_document(
     .await?;
 
     if let Some(remote) = remote_pin {
-        if let Err(error) = crate::kubo::replace_named_remote_pin(
+        if let Err(error) = crate::content::replace_named_remote_pin(
             &kubo_url,
             &remote.service,
             &remote.name,
@@ -269,6 +272,34 @@ pub async fn do_publish_own_document(
             );
         }
     }
+    Ok(())
+}
+
+/// The 32-byte Ed25519 IPNS secret as a fixed array.
+fn ipns_key_array(key: &[u8]) -> Result<[u8; 32]> {
+    key.try_into()
+        .map_err(|_| anyhow!("IPNS secret key must be 32 bytes, got {}", key.len()))
+}
+
+/// Embedded-node equivalent of the Kubo DID publish: store the already-signed
+/// DAG-CBOR document, pin it, and point the DID's IPNS name at it.
+async fn publish_document_embedded(
+    node: &crate::embedded::EmbeddedNode,
+    doc_cbor: &[u8],
+    ipns_secret_key: &Zeroizing<Vec<u8>>,
+    ipns_publish: IpnsPublishSettings,
+) -> Result<()> {
+    let key = ipns_key_array(ipns_secret_key.as_slice())?;
+    let cid = node
+        .dag_put_cbor(doc_cbor)
+        .await
+        .context("embedded DID document store failed")?;
+    if let Err(error) = node.pin_add(&cid).await {
+        warn!(cid = %cid, error = %error, "embedded DID document pin failed");
+    }
+    node.ipns_publish(&key, &cid, ipns_publish.lifetime_hours, None)
+        .await
+        .context("embedded DID name publish failed")?;
     Ok(())
 }
 
@@ -341,6 +372,20 @@ pub async fn resolve_runtime_root_cid_by_ipns_id(
     kubo_url: &str,
     ipns_id: &str,
 ) -> Result<Option<String>> {
+    if let Some(node) = crate::content::embedded() {
+        let Some(value) = node
+            .resolve_ipns(ipns_id)
+            .await
+            .context("resolving runtime root CID from embedded IPNS")?
+        else {
+            return Ok(None);
+        };
+        let cid = value
+            .trim()
+            .strip_prefix("/ipfs/")
+            .map_or_else(|| value.trim().to_string(), ToString::to_string);
+        return Ok((!cid.is_empty()).then_some(cid));
+    }
     let key_id = list_keys(kubo_url).await?.into_iter().find_map(|(_, id)| {
         if id == ipns_id {
             Some(id)
@@ -368,6 +413,16 @@ pub async fn publish_runtime_root_cid(
     root_cid: &str,
     ipns_publish: IpnsPublishSettings,
 ) -> Result<String> {
+    if let Some(node) = crate::content::embedded() {
+        return node
+            .ipns_publish(
+                runtime_ipns_key,
+                root_cid,
+                ipns_publish.lifetime_hours,
+                None,
+            )
+            .await;
+    }
     let runtime_ipns_id =
         ipns_from_secret(*runtime_ipns_key).context("failed to derive runtime IPNS id")?;
     let key_name = ipns_key_name_for_parts(&["runtime", runtime_slug, "runtime"], &runtime_ipns_id);
@@ -440,7 +495,7 @@ async fn dag_put_cbor(kubo_url: &str, data: &[u8], pin: bool) -> Result<String> 
         .mime_str("application/octet-stream")?;
     let form = multipart::Form::new().part("file", part);
 
-    let body = crate::kubo::client()
+    let body = crate::content::client()
         .post(url)
         .query(&[
             ("store-codec", "dag-cbor"),
@@ -533,7 +588,7 @@ fn build_ipns_publish_client(timeout_secs: u64) -> reqwest::Client {
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(timeout_secs))
         .build()
-        .unwrap_or_else(|_| crate::kubo::client().clone())
+        .unwrap_or_else(|_| crate::content::client().clone())
 }
 
 async fn resolve_ipns_path(kubo_url: &str, key_id: &str) -> Result<Option<String>> {
@@ -541,7 +596,7 @@ async fn resolve_ipns_path(kubo_url: &str, key_id: &str) -> Result<Option<String
     let url = format!("{base}/api/v0/name/resolve");
     let arg = format!("/ipns/{key_id}");
 
-    let body = crate::kubo::client()
+    let body = crate::content::client()
         .post(url)
         .query(&[("arg", arg.as_str()), ("recursive", "true")])
         .send()
@@ -614,7 +669,7 @@ async fn list_keys(kubo_url: &str) -> Result<Vec<(String, String)>> {
     let base = kubo_url.trim_end_matches('/');
     let url = format!("{base}/api/v0/key/list");
 
-    let body = crate::kubo::client()
+    let body = crate::content::client()
         .post(url)
         .send()
         .await?
@@ -657,7 +712,7 @@ async fn import_key(kubo_url: &str, key_name: &str, key_bytes: Vec<u8>) -> Resul
         .mime_str("application/octet-stream")?;
     let form = multipart::Form::new().part("file", part);
 
-    let body = crate::kubo::client()
+    let body = crate::content::client()
         .post(url)
         .query(&[
             ("arg", key_name),
@@ -974,6 +1029,46 @@ pub async fn handle_ipfs_message(
     }
 }
 
+/// Store a DID document in the active content backend, publish it to the
+/// DID's IPNS name, and move the local pin to the new CID.
+async fn store_and_publish_did_document(
+    ctx: &IpfsHandlerCtx<'_>,
+    document_did: &ma_core::Did,
+    document: &ma_core::Document,
+    document_bytes: &[u8],
+    key: &Zeroizing<Vec<u8>>,
+    old_cid: Option<&str>,
+) -> Result<(String, Result<()>)> {
+    if let Some(node) = crate::content::embedded() {
+        let key_bytes = ipns_key_array(key.as_slice())?;
+        let cid = node
+            .dag_put_cbor(document_bytes)
+            .await
+            .context("embedded DID document store failed")?;
+        node.ipns_publish(&key_bytes, &cid, ctx.ipns_publish.lifetime_hours, None)
+            .await
+            .context("embedded DID name publish failed")?;
+        let pin_result = match old_cid {
+            Some(old) if old != cid => node.pin_update(old, &cid).await,
+            _ => node.pin_add(&cid).await,
+        };
+        return Ok((cid, pin_result));
+    }
+    let key_name = ma_core::ipfs::ipns_key_name_for_document(document);
+    ensure_kubo_ipns_key(ctx.kubo_rpc_url, &key_name, &document_did.ipns, key).await?;
+    let cid = dag_put_cbor(ctx.kubo_rpc_url, document_bytes, false)
+        .await
+        .context("kubo DID document store failed")?;
+    name_publish(ctx.kubo_rpc_url, &key_name, &cid, ctx.ipns_publish)
+        .await
+        .context("kubo DID name publish failed")?;
+    let pin_result = match old_cid {
+        Some(old) if old != cid => crate::content::pin_update(ctx.kubo_rpc_url, old, &cid).await,
+        _ => crate::content::pin_add(ctx.kubo_rpc_url, &cid).await,
+    };
+    Ok((cid, pin_result))
+}
+
 async fn handle_did_document_publish(
     message: &ma_core::Message,
     v: ma_core::ValidatedIdentityPublish,
@@ -1001,24 +1096,21 @@ async fn handle_did_document_publish(
         .await;
 
     let key = Zeroizing::new(ipns_secret_key);
-    let key_name = ma_core::ipfs::ipns_key_name_for_document(&document);
     let did_key = document_did.id().clone();
-    ensure_kubo_ipns_key(ctx.kubo_rpc_url, &key_name, &document_did.ipns, &key).await?;
     let old_cid = ctx.published_did_cids.lock().await.get(&did_key).cloned();
-    let cid = dag_put_cbor(ctx.kubo_rpc_url, &document_bytes, false)
-        .await
-        .context("kubo DID document store failed")?;
-    name_publish(ctx.kubo_rpc_url, &key_name, &cid, ctx.ipns_publish)
-        .await
-        .context("kubo DID name publish failed")?;
+    let (cid, pin_result) = store_and_publish_did_document(
+        ctx,
+        &document_did,
+        &document,
+        &document_bytes,
+        &key,
+        old_cid.as_deref(),
+    )
+    .await?;
     ctx.published_did_cids
         .lock()
         .await
         .insert(did_key, cid.clone());
-    let pin_result = match old_cid.as_deref() {
-        Some(old) if old != cid => crate::kubo::pin_update(ctx.kubo_rpc_url, old, &cid).await,
-        Some(_) | None => crate::kubo::pin_add(ctx.kubo_rpc_url, &cid).await,
-    };
     if let Err(err) = pin_result {
         warn!(
             did = %document_did.id(),
@@ -1089,7 +1181,7 @@ async fn replace_owner_remote_pin(
     cid: &str,
 ) {
     let name = crate::bootstrap::owner_did_remote_pin_name(from);
-    match crate::kubo::replace_named_remote_pin(
+    match crate::content::replace_named_remote_pin(
         ctx.kubo_rpc_url,
         &configured_remote.service,
         &name,
@@ -1134,15 +1226,15 @@ async fn handle_ipfs_store(
     let cid = if v.content_type == "application/vnd.ipld.dag-cbor" {
         let val: serde_json::Value = ciborium::de::from_reader(v.content.as_slice())
             .context("failed to decode incoming DAG-CBOR")?;
-        let cid = crate::kubo::dag_put(ctx.kubo_rpc_url, &val)
+        let cid = crate::content::dag_put(ctx.kubo_rpc_url, &val)
             .await
             .context("dag put failed")?;
-        crate::kubo::pin_add(ctx.kubo_rpc_url, &cid)
+        crate::content::pin_add(ctx.kubo_rpc_url, &cid)
             .await
             .context("pin stored DAG-CBOR failed")?;
         cid
     } else {
-        crate::kubo::ipfs_add_bytes_unpinned(ctx.kubo_rpc_url, v.content.clone())
+        crate::content::ipfs_add_bytes_unpinned(ctx.kubo_rpc_url, v.content.clone())
             .await
             .context("ipfs add failed")?
     };

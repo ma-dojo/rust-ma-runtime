@@ -48,7 +48,7 @@ pub fn is_owner(owners: &[String], caller: &str) -> bool {
 /// never match a caller, so accepting it would turn an authoring mistake into
 /// a silent deny.
 pub async fn load_acl_from_cid(kubo_rpc_url: &str, cid: &str) -> Result<AclMap> {
-    let acl = crate::kubo::dag_get::<AclMap>(kubo_rpc_url, cid)
+    let acl = crate::content::dag_get::<AclMap>(kubo_rpc_url, cid)
         .await
         .with_context(|| format!("fetching ACL document {cid}"))?;
     ma_core::validate_acl_map(&acl).with_context(|| format!("validating ACL document {cid}"))?;

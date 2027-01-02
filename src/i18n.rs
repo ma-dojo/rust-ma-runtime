@@ -12,8 +12,8 @@ use fluent::{FluentBundle, FluentResource};
 use noyalib::compat::serde_yaml;
 use unic_langid::LanguageIdentifier;
 
+use crate::content;
 use crate::entity::{IpldLink, RuntimeManifest};
-use crate::kubo;
 
 /// All messages keyed by `(lang_code, message_id)`. Wrapped in `RwLock` so
 /// the runtime language can be switched at any time without restart.
@@ -312,7 +312,7 @@ pub async fn switch_lang(lang: &str, kubo_url: &str) {
         let Some(link) = lang_map.get(lang) else {
             return;
         };
-        let Ok(bytes) = kubo::cat_bytes(kubo_url, &link.cid).await else {
+        let Ok(bytes) = content::cat_bytes(kubo_url, &link.cid).await else {
             return;
         };
         let Ok(ftl) = String::from_utf8(bytes) else {
@@ -427,12 +427,12 @@ async fn fetch_lang_map(
     root_cid: Option<&str>,
 ) -> HashMap<String, IpldLink> {
     if let Some(cid) = lang_cid {
-        if let Ok(map) = kubo::dag_get(kubo_url, cid).await {
+        if let Ok(map) = content::dag_get(kubo_url, cid).await {
             return map;
         }
     }
     if let Some(cid) = root_cid {
-        if let Ok(manifest) = kubo::dag_get::<RuntimeManifest>(kubo_url, cid).await {
+        if let Ok(manifest) = content::dag_get::<RuntimeManifest>(kubo_url, cid).await {
             return manifest.i18n;
         }
     }
@@ -442,7 +442,7 @@ async fn fetch_lang_map(
 /// Resolve the active language code from `manifest.config["i18n"]`.
 /// Returns `None` when the manifest is unreachable or the key is absent.
 pub async fn resolve_active_lang(kubo_url: &str, root_cid: &str) -> Option<String> {
-    let manifest: RuntimeManifest = kubo::dag_get(kubo_url, root_cid).await.ok()?;
+    let manifest: RuntimeManifest = content::dag_get(kubo_url, root_cid).await.ok()?;
     manifest
         .config
         .get("i18n")
@@ -459,7 +459,7 @@ async fn load_all_messages(
 
     let lang_map = fetch_lang_map(kubo_url, lang_cid, root_cid).await;
     for (code, link) in &lang_map {
-        if let Ok(bytes) = kubo::cat_bytes(kubo_url, &link.cid).await {
+        if let Ok(bytes) = content::cat_bytes(kubo_url, &link.cid).await {
             if let Ok(ftl) = String::from_utf8(bytes) {
                 all.insert(code.clone(), parse_ftl(&ftl, code));
             }

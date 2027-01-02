@@ -144,7 +144,7 @@ pub(super) async fn current_root_cid(ctx: &CrudHandlerCtx) -> Result<String> {
 /// Fetch and deserialise the current `RuntimeManifest` from IPFS.
 pub(super) async fn load_manifest(ctx: &CrudHandlerCtx) -> Result<RuntimeManifest> {
     let root_cid = current_root_cid(ctx).await?;
-    crate::kubo::dag_get(&ctx.kubo_rpc_url, &root_cid).await
+    crate::content::dag_get(&ctx.kubo_rpc_url, &root_cid).await
 }
 
 pub(super) async fn runtime_config_snapshot(
@@ -159,7 +159,7 @@ pub(super) async fn runtime_config_snapshot(
 /// into `group_cache` under `name`. Logs success or failure; non-fatal either
 /// way — a group that fails to load simply resolves to no members.
 pub(super) async fn group_cache_update(ctx: &CrudHandlerCtx, name: &str, cid: &str) {
-    match crate::kubo::dag_get::<Vec<String>>(&ctx.kubo_rpc_url, cid).await {
+    match crate::content::dag_get::<Vec<String>>(&ctx.kubo_rpc_url, cid).await {
         Ok(members) => {
             ctx.group_cache
                 .write()
@@ -195,7 +195,7 @@ pub(super) async fn prefetch_kind_tree(ctx: &CrudHandlerCtx, tree: &KindTree) ->
             let kubo_rpc_url = Arc::clone(&ctx.kubo_rpc_url);
             let (protocol, cid) = (protocol.clone(), cid.clone());
             pending.spawn(async move {
-                crate::kubo::dag_get::<KindNode>(&kubo_rpc_url, &cid)
+                crate::content::dag_get::<KindNode>(&kubo_rpc_url, &cid)
                     .await
                     .with_context(|| format!("fetching overlay kind {protocol} ({cid})"))
                     .map(|_| ())
@@ -217,7 +217,7 @@ async fn load_raw_kind_nodes(
 ) -> HashMap<String, KindNode> {
     let mut raw_kinds = HashMap::new();
     for (protocol, link) in manifest.kinds.iter_protocols() {
-        match crate::kubo::dag_get::<KindNode>(&ctx.kubo_rpc_url, &link.cid).await {
+        match crate::content::dag_get::<KindNode>(&ctx.kubo_rpc_url, &link.cid).await {
             Ok(kind) => {
                 raw_kinds.insert(protocol, kind);
             }
@@ -377,7 +377,8 @@ pub(super) async fn spawn_kind_dependency_reloads_for(
 
     let mut reload_count = 0usize;
     for (name, link) in manifest.entities {
-        let entity_node: EntityNode = match crate::kubo::dag_get(&ctx.kubo_rpc_url, &link.cid).await
+        let entity_node: EntityNode = match crate::content::dag_get(&ctx.kubo_rpc_url, &link.cid)
+            .await
         {
             Ok(entity) => entity,
             Err(e) => {
@@ -493,21 +494,22 @@ async fn resolve_kind_node_for_reload(
         return Err(());
     };
 
-    let manifest: RuntimeManifest = match crate::kubo::dag_get(&ctx.kubo_rpc_url, &root_cid).await {
-        Ok(m) => m,
-        Err(e) => {
-            let reason = format!("failed to load manifest for kind lookup: {e}");
-            warn!(
-                name = %name,
-                kind = %entity_kind,
-                error = %e,
-                "{}",
-                crate::i18n::t("entity-reload-kind-lookup-failed")
-            );
-            mark_entity_reload_failed(&ctx.manifest_writer, name, &reason).await;
-            return Err(());
-        }
-    };
+    let manifest: RuntimeManifest =
+        match crate::content::dag_get(&ctx.kubo_rpc_url, &root_cid).await {
+            Ok(m) => m,
+            Err(e) => {
+                let reason = format!("failed to load manifest for kind lookup: {e}");
+                warn!(
+                    name = %name,
+                    kind = %entity_kind,
+                    error = %e,
+                    "{}",
+                    crate::i18n::t("entity-reload-kind-lookup-failed")
+                );
+                mark_entity_reload_failed(&ctx.manifest_writer, name, &reason).await;
+                return Err(());
+            }
+        };
 
     let Some(kind_link) = manifest.kinds.get_protocol(entity_kind).cloned() else {
         let reason = format!("kind '{entity_kind}' is not in manifest; cannot reload entity");
@@ -521,7 +523,8 @@ async fn resolve_kind_node_for_reload(
         return Err(());
     };
 
-    let raw_kind: KindNode = match crate::kubo::dag_get(&ctx.kubo_rpc_url, &kind_link.cid).await {
+    let raw_kind: KindNode = match crate::content::dag_get(&ctx.kubo_rpc_url, &kind_link.cid).await
+    {
         Ok(k) => k,
         Err(e) => {
             let reason = format!("failed to fetch kind node: {e}");
@@ -779,12 +782,14 @@ mod reload_tests {
         let replacement_kind = stateful_kind(protocol, Evaluator::Extism, Some(&wasm_cid));
         let old_state_cid = kubo.add_bytes(b"old room state".to_vec()).await;
         let node = entity_node(protocol, &old_state_cid);
-        let entity_cid = crate::kubo::dag_put(kubo.url(), &node).await.unwrap();
+        let entity_cid = crate::content::dag_put(kubo.url(), &node).await.unwrap();
         let mut manifest = RuntimeManifest::default();
         manifest
             .entities
             .insert("room".to_string(), IpldLink::new(entity_cid));
-        let root_cid = crate::kubo::dag_put(kubo.url(), &manifest).await.unwrap();
+        let root_cid = crate::content::dag_put(kubo.url(), &manifest)
+            .await
+            .unwrap();
         let stats = Arc::new(RwLock::new(Stats {
             root_cid: Some(root_cid.clone()),
             ..Default::default()
@@ -889,16 +894,16 @@ mod reload_tests {
     /// "room" entity node.
     async fn assert_reloaded_state_persisted(kubo: &MockKubo, stats: &Arc<RwLock<Stats>>) {
         let latest_root = stats.read().await.root_cid.clone().unwrap();
-        let latest_manifest: RuntimeManifest = crate::kubo::dag_get(kubo.url(), &latest_root)
+        let latest_manifest: RuntimeManifest = crate::content::dag_get(kubo.url(), &latest_root)
             .await
             .unwrap();
-        let latest_entity: EntityNode = crate::kubo::dag_get(
+        let latest_entity: EntityNode = crate::content::dag_get(
             kubo.url(),
             &latest_manifest.entities.get("room").unwrap().cid,
         )
         .await
         .unwrap();
-        let saved_state = crate::kubo::cat_bytes(
+        let saved_state = crate::content::cat_bytes(
             kubo.url(),
             &latest_entity.state.expect("state CID after reload").cid,
         )

@@ -449,7 +449,7 @@ pub async fn resolve_kind_extends(
                 kind.protocol
             )
         })?;
-        let base: KindNode = crate::kubo::dag_get(kubo_url, &base_link.cid).await?;
+        let base: KindNode = crate::content::dag_get(kubo_url, &base_link.cid).await?;
         let base_extends = base.extends.clone();
         kind = merge_kind_over_base(base, kind);
         kind.extends = base_extends;
@@ -1210,7 +1210,7 @@ mod tests {
             },
             extends: None,
         };
-        let base_cid = crate::kubo::dag_put(kubo.url(), &base).await.unwrap();
+        let base_cid = crate::content::dag_put(kubo.url(), &base).await.unwrap();
 
         let mut manifest = RuntimeManifest::default();
         manifest

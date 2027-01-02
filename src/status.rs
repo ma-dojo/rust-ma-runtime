@@ -329,7 +329,7 @@ async fn manifest_config_string(
     let Some(root_cid) = root_cid else {
         return default_config_string(key);
     };
-    let Ok(manifest) = crate::kubo::dag_get::<RuntimeManifest>(kubo_url, root_cid).await else {
+    let Ok(manifest) = crate::content::dag_get::<RuntimeManifest>(kubo_url, root_cid).await else {
         return default_config_string(key);
     };
     let value = manifest
@@ -537,7 +537,7 @@ async fn kubo_gateway_bytes(kubo_url: &str, ipfs_path: &str) -> anyhow::Result<O
 
 async fn kubo_cat_ipfs_path(kubo_url: &str, ipfs_path: &str) -> anyhow::Result<Option<Vec<u8>>> {
     let base = kubo_url.trim_end_matches('/');
-    let response = crate::kubo::client()
+    let response = crate::content::client()
         .post(format!("{base}/api/v0/cat"))
         .query(&[("arg", ipfs_path)])
         .send()
@@ -553,11 +553,11 @@ async fn kubo_block_get_ipld_path(
     kubo_url: &str,
     ipfs_path: &str,
 ) -> anyhow::Result<Option<Vec<u8>>> {
-    let Ok(cid) = crate::kubo::dag_resolve(kubo_url, ipfs_path).await else {
+    let Ok(cid) = crate::content::dag_resolve(kubo_url, ipfs_path).await else {
         return Ok(None);
     };
     let base = kubo_url.trim_end_matches('/');
-    let response = crate::kubo::client()
+    let response = crate::content::client()
         .post(format!("{base}/api/v0/block/get"))
         .query(&[("arg", cid.as_str())])
         .send()
@@ -794,11 +794,11 @@ pub async fn bootstrap_minimal_manifest(
         }
     }
 
-    let acl_cid = crate::kubo::dag_put(kubo_rpc_url, &acl_map)
+    let acl_cid = crate::content::dag_put(kubo_rpc_url, &acl_map)
         .await
         .context("dag_put owner-only ACL")?;
 
-    let owners_cid = crate::kubo::dag_put(kubo_rpc_url, &owners.to_vec())
+    let owners_cid = crate::content::dag_put(kubo_rpc_url, &owners.to_vec())
         .await
         .context("dag_put owners group")?;
 
@@ -822,11 +822,11 @@ pub async fn bootstrap_minimal_manifest(
         ..Default::default()
     };
 
-    let root_cid = crate::kubo::dag_put(kubo_rpc_url, &manifest)
+    let root_cid = crate::content::dag_put(kubo_rpc_url, &manifest)
         .await
         .context("dag_put minimal manifest")?;
 
-    crate::kubo::pin_add(kubo_rpc_url, &root_cid)
+    crate::content::pin_add(kubo_rpc_url, &root_cid)
         .await
         .context("pinning minimal manifest")?;
 

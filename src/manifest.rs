@@ -75,8 +75,8 @@ impl ManifestWriter {
         manifest: &RuntimeManifest,
     ) -> Result<String> {
         let inner = &self.inner;
-        let new_cid = crate::kubo::dag_put(&inner.kubo_url, manifest).await?;
-        if let Err(e) = crate::kubo::pin_update(&inner.kubo_url, &old_cid, &new_cid).await {
+        let new_cid = crate::content::dag_put(&inner.kubo_url, manifest).await?;
+        if let Err(e) = crate::content::pin_update(&inner.kubo_url, &old_cid, &new_cid).await {
             warn!(old = %old_cid, new = %new_cid, error = %e, "{}", crate::i18n::t("manifest-pin-update-failed"));
         }
 
@@ -93,7 +93,7 @@ impl ManifestWriter {
         if let Some(m) = guard.manifest.take() {
             return Ok(m);
         }
-        crate::kubo::dag_get(kubo_url, &guard.cid).await
+        crate::content::dag_get(kubo_url, &guard.cid).await
     }
 
     /// Apply `f` to the current manifest, publish it, swap the pin, and return
@@ -149,13 +149,13 @@ impl ManifestWriter {
         };
         let manifest: RuntimeManifest = match manifest_cached {
             Some(m) => m,
-            None => crate::kubo::dag_get(&inner.kubo_url, &cid).await?,
+            None => crate::content::dag_get(&inner.kubo_url, &cid).await?,
         };
         let entity_link = manifest
             .entities
             .get(fragment)
             .ok_or_else(|| anyhow::anyhow!("entity '{fragment}' is not in the manifest"))?;
-        crate::kubo::dag_get(&inner.kubo_url, &entity_link.cid).await
+        crate::content::dag_get(&inner.kubo_url, &entity_link.cid).await
     }
 
     /// Load the entity node at `fragment`, apply `mutate` to it, and publish
@@ -178,14 +178,14 @@ impl ManifestWriter {
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("entity '{fragment}' is not in the manifest"))?;
         let mut entity_node: EntityNode =
-            crate::kubo::dag_get(&inner.kubo_url, &entity_link.cid).await?;
+            crate::content::dag_get(&inner.kubo_url, &entity_link.cid).await?;
 
         if !mutate(&mut entity_node) {
             guard.manifest = Some(manifest);
             return Ok(old_cid);
         }
 
-        let entity_cid = crate::kubo::dag_put(&inner.kubo_url, &entity_node).await?;
+        let entity_cid = crate::content::dag_put(&inner.kubo_url, &entity_node).await?;
         manifest
             .entities
             .insert(fragment.to_string(), IpldLink::new(&entity_cid));
@@ -258,7 +258,7 @@ impl ManifestWriter {
 
     /// Publish `entity_node` to Kubo and insert it at `fragment` in the manifest.
     pub async fn insert_entity(&self, fragment: &str, entity_node: &EntityNode) -> Result<()> {
-        let entity_cid = crate::kubo::dag_put(&self.inner.kubo_url, entity_node).await?;
+        let entity_cid = crate::content::dag_put(&self.inner.kubo_url, entity_node).await?;
         let fragment = fragment.to_string();
         self.mutate(move |m| {
             m.entities.insert(fragment, IpldLink::new(&entity_cid));
@@ -288,7 +288,7 @@ mod tests {
 
     /// Publish an empty manifest to the mock and return `(root_cid, stats)`.
     async fn seed(kubo: &MockKubo) -> (String, Arc<RwLock<Stats>>) {
-        let initial = crate::kubo::dag_put(kubo.url(), &RuntimeManifest::default())
+        let initial = crate::content::dag_put(kubo.url(), &RuntimeManifest::default())
             .await
             .unwrap();
         let stats = Arc::new(RwLock::new(Stats {
@@ -324,7 +324,9 @@ mod tests {
         }
 
         let final_cid = stats.read().await.root_cid.clone().unwrap();
-        let m: RuntimeManifest = crate::kubo::dag_get(kubo.url(), &final_cid).await.unwrap();
+        let m: RuntimeManifest = crate::content::dag_get(kubo.url(), &final_cid)
+            .await
+            .unwrap();
         assert_eq!(m.entities.len(), 25, "every concurrent insert must survive");
     }
 
@@ -346,7 +348,7 @@ mod tests {
         }
 
         let cid = stats.read().await.root_cid.clone().unwrap();
-        let m: RuntimeManifest = crate::kubo::dag_get(kubo.url(), &cid).await.unwrap();
+        let m: RuntimeManifest = crate::content::dag_get(kubo.url(), &cid).await.unwrap();
         assert_eq!(m.entities.len(), 3);
     }
 
@@ -365,14 +367,16 @@ mod tests {
             initialised: false,
             reload_error: None,
         };
-        let entity_cid = crate::kubo::dag_put(kubo.url(), &entity_node)
+        let entity_cid = crate::content::dag_put(kubo.url(), &entity_node)
             .await
             .unwrap();
         let mut manifest = RuntimeManifest::default();
         manifest
             .entities
             .insert("room".to_string(), IpldLink::new(entity_cid));
-        let initial = crate::kubo::dag_put(kubo.url(), &manifest).await.unwrap();
+        let initial = crate::content::dag_put(kubo.url(), &manifest)
+            .await
+            .unwrap();
         let stats = Arc::new(RwLock::new(Stats {
             root_cid: Some(initial.clone()),
             ..Default::default()
@@ -385,11 +389,12 @@ mod tests {
             stats.read().await.root_cid.as_deref(),
             Some(root_cid.as_str())
         );
-        let updated_manifest: RuntimeManifest =
-            crate::kubo::dag_get(kubo.url(), &root_cid).await.unwrap();
+        let updated_manifest: RuntimeManifest = crate::content::dag_get(kubo.url(), &root_cid)
+            .await
+            .unwrap();
         let updated_link = updated_manifest.entities.get("room").unwrap();
         let updated_node: crate::entity::EntityNode =
-            crate::kubo::dag_get(kubo.url(), &updated_link.cid)
+            crate::content::dag_get(kubo.url(), &updated_link.cid)
                 .await
                 .unwrap();
         assert_eq!(updated_node.state.unwrap().cid, "bafystate");
@@ -410,14 +415,16 @@ mod tests {
             initialised: false,
             reload_error: None,
         };
-        let entity_cid = crate::kubo::dag_put(kubo.url(), &entity_node)
+        let entity_cid = crate::content::dag_put(kubo.url(), &entity_node)
             .await
             .unwrap();
         let mut manifest = RuntimeManifest::default();
         manifest
             .entities
             .insert("concourse".to_string(), IpldLink::new(entity_cid));
-        let initial = crate::kubo::dag_put(kubo.url(), &manifest).await.unwrap();
+        let initial = crate::content::dag_put(kubo.url(), &manifest)
+            .await
+            .unwrap();
         let stats = Arc::new(RwLock::new(Stats {
             root_cid: Some(initial.clone()),
             ..Default::default()
@@ -429,11 +436,12 @@ mod tests {
             .await
             .unwrap();
 
-        let updated_manifest: RuntimeManifest =
-            crate::kubo::dag_get(kubo.url(), &root_cid).await.unwrap();
+        let updated_manifest: RuntimeManifest = crate::content::dag_get(kubo.url(), &root_cid)
+            .await
+            .unwrap();
         let updated_link = updated_manifest.entities.get("concourse").unwrap();
         let updated_node: crate::entity::EntityNode =
-            crate::kubo::dag_get(kubo.url(), &updated_link.cid)
+            crate::content::dag_get(kubo.url(), &updated_link.cid)
                 .await
                 .unwrap();
         assert!(updated_node.initialised);
@@ -455,14 +463,16 @@ mod tests {
             initialised: true,
             reload_error: None,
         };
-        let entity_cid = crate::kubo::dag_put(kubo.url(), &entity_node)
+        let entity_cid = crate::content::dag_put(kubo.url(), &entity_node)
             .await
             .unwrap();
         let mut manifest = RuntimeManifest::default();
         manifest
             .entities
             .insert("concourse".to_string(), IpldLink::new(entity_cid));
-        let initial = crate::kubo::dag_put(kubo.url(), &manifest).await.unwrap();
+        let initial = crate::content::dag_put(kubo.url(), &manifest)
+            .await
+            .unwrap();
         let stats = Arc::new(RwLock::new(Stats {
             root_cid: Some(initial.clone()),
             ..Default::default()
@@ -473,12 +483,12 @@ mod tests {
             .set_entity_reload_error("concourse", Some("kind fetch failed"))
             .await
             .unwrap();
-        let failed_manifest: RuntimeManifest = crate::kubo::dag_get(kubo.url(), &failed_root)
+        let failed_manifest: RuntimeManifest = crate::content::dag_get(kubo.url(), &failed_root)
             .await
             .unwrap();
         let failed_link = failed_manifest.entities.get("concourse").unwrap();
         let failed_node: crate::entity::EntityNode =
-            crate::kubo::dag_get(kubo.url(), &failed_link.cid)
+            crate::content::dag_get(kubo.url(), &failed_link.cid)
                 .await
                 .unwrap();
         assert_eq!(
@@ -490,12 +500,12 @@ mod tests {
             .set_entity_reload_error("concourse", None)
             .await
             .unwrap();
-        let cleared_manifest: RuntimeManifest = crate::kubo::dag_get(kubo.url(), &cleared_root)
+        let cleared_manifest: RuntimeManifest = crate::content::dag_get(kubo.url(), &cleared_root)
             .await
             .unwrap();
         let cleared_link = cleared_manifest.entities.get("concourse").unwrap();
         let cleared_node: crate::entity::EntityNode =
-            crate::kubo::dag_get(kubo.url(), &cleared_link.cid)
+            crate::content::dag_get(kubo.url(), &cleared_link.cid)
                 .await
                 .unwrap();
         assert_eq!(cleared_node.reload_error, None);
@@ -536,7 +546,9 @@ mod tests {
             Some(new_root.as_str()),
             "remote root pin configuration must not block local manifest commits"
         );
-        let manifest: RuntimeManifest = crate::kubo::dag_get(kubo.url(), &new_root).await.unwrap();
+        let manifest: RuntimeManifest = crate::content::dag_get(kubo.url(), &new_root)
+            .await
+            .unwrap();
         assert!(manifest.entities.contains_key("room"));
     }
 }

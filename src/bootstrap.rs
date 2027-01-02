@@ -19,11 +19,11 @@ use noyalib::compat::serde_yaml;
 use serde::{Deserialize, Serialize};
 
 use crate::acl::AclMap;
+use crate::content;
 use crate::entity::Evaluator;
 use crate::entity::{
     EntityNode, IpldLink, KindNode, KindRegistry, KindTree, PluginKind, RuntimeManifest,
 };
-use crate::kubo;
 use crate::plugin;
 
 /// Today's UTC date suffix, giving each managed pin one daily backup.
@@ -116,7 +116,7 @@ pub async fn replace_remote_root_pin(
     let Some(remote) = remote_pin else {
         return Ok(());
     };
-    let removed = crate::kubo::replace_named_remote_pin(
+    let removed = crate::content::replace_named_remote_pin(
         kubo_url,
         &remote.service,
         &remote.name,
@@ -285,10 +285,10 @@ pub async fn run_kinds_bootstrap(yaml_path: &std::path::Path, kubo_url: &str) ->
         .with_context(|| format!("reading bootstrap file: {}", yaml_path.display()))?;
     let yaml: BootstrapYaml = serde_yaml::from_str(&raw).context("parsing bootstrap YAML")?;
     let kinds = publish_kinds(&yaml.runtime, kubo_url).await?;
-    let cid = kubo::dag_put(kubo_url, &kinds)
+    let cid = content::dag_put(kubo_url, &kinds)
         .await
         .context("dag_put kinds tree")?;
-    kubo::pin_add(kubo_url, &cid)
+    content::pin_add(kubo_url, &cid)
         .await
         .context("pinning kinds tree")?;
     tracing::info!(kinds_cid = %cid, "{}", crate::i18n::t("bootstrap-kinds-tree-published"));
@@ -306,10 +306,10 @@ pub async fn apply_kinds_overlay(
     kinds_cid: &str,
     kubo_url: &str,
 ) -> Result<KindsOverlayResult> {
-    let mut manifest: RuntimeManifest = kubo::dag_get(kubo_url, root_cid)
+    let mut manifest: RuntimeManifest = content::dag_get(kubo_url, root_cid)
         .await
         .with_context(|| format!("fetching runtime manifest {root_cid}"))?;
-    let kinds: KindTree = kubo::dag_get(kubo_url, kinds_cid)
+    let kinds: KindTree = content::dag_get(kubo_url, kinds_cid)
         .await
         .with_context(|| format!("fetching kinds tree {kinds_cid}"))?;
     let changed_protocols = apply_kinds_tree_overlay(&mut manifest, &kinds, kubo_url).await?;
@@ -320,10 +320,10 @@ pub async fn apply_kinds_overlay(
         });
     }
 
-    let new_root_cid = kubo::dag_put(kubo_url, &manifest)
+    let new_root_cid = content::dag_put(kubo_url, &manifest)
         .await
         .context("dag_put root manifest after kinds overlay")?;
-    if let Err(e) = kubo::pin_update(kubo_url, root_cid, &new_root_cid).await {
+    if let Err(e) = content::pin_update(kubo_url, root_cid, &new_root_cid).await {
         tracing::warn!(
             old = %root_cid,
             new = %new_root_cid,
@@ -352,7 +352,7 @@ pub async fn apply_kinds_tree_overlay(
     let mut candidate_manifest = manifest.clone();
     let mut overlay_kinds = Vec::new();
     for (protocol, link) in kinds.iter_protocols() {
-        let raw_kind: KindNode = kubo::dag_get(kubo_url, &link.cid)
+        let raw_kind: KindNode = content::dag_get(kubo_url, &link.cid)
             .await
             .with_context(|| format!("fetching overlay kind {protocol}"))?;
         if raw_kind.protocol != protocol {
@@ -426,7 +426,7 @@ pub async fn build_manifest(
         grp: grp_map,
         config: runtime_config,
     };
-    let root_cid = kubo::dag_put(kubo_url, &root)
+    let root_cid = content::dag_put(kubo_url, &root)
         .await
         .context("dag_put root manifest")?;
     tracing::info!(root_cid = %root_cid, "{}", crate::i18n::t("bootstrap-runtime-manifest-published"));
@@ -440,7 +440,7 @@ pub async fn build_manifest(
         );
     }
     if let Some(old) = old_root_cid {
-        if let Err(e) = kubo::pin_update(kubo_url, old, &root_cid).await {
+        if let Err(e) = content::pin_update(kubo_url, old, &root_cid).await {
             tracing::warn!(
                 old = %old,
                 new = %root_cid,
@@ -450,7 +450,7 @@ pub async fn build_manifest(
             );
         }
     } else {
-        kubo::pin_add(kubo_url, &root_cid)
+        content::pin_add(kubo_url, &root_cid)
             .await
             .context("pinning new root manifest")?;
     }
@@ -471,7 +471,7 @@ async fn publish_kinds(cfg: &BootstrapRuntime, kubo_url: &str) -> Result<KindTre
             attributes: bk.attributes.clone(),
             extends: bk.extends.clone(),
         };
-        let cid = kubo::dag_put(kubo_url, &node)
+        let cid = content::dag_put(kubo_url, &node)
             .await
             .with_context(|| format!("dag_put kind {protocol}"))?;
         tracing::info!(protocol = %protocol, cid = %cid, "{}", crate::i18n::t("bootstrap-kind-published"));
@@ -526,7 +526,7 @@ async fn publish_entities(
                     initialised: false,
                     reload_error: None,
                 };
-                let cid = kubo::dag_put(kubo_url, &node)
+                let cid = content::dag_put(kubo_url, &node)
                     .await
                     .with_context(|| format!("dag_put entity {name}"))?;
                 tracing::info!(name = %name, cid = %cid, "{}", crate::i18n::t("bootstrap-entity-published"));
@@ -544,7 +544,7 @@ async fn publish_named_acls(
 ) -> Result<HashMap<String, IpldLink>> {
     let mut acls_map: HashMap<String, IpldLink> = HashMap::new();
     for (name, acl) in &cfg.acls {
-        let cid = kubo::dag_put(kubo_url, acl)
+        let cid = content::dag_put(kubo_url, acl)
             .await
             .with_context(|| format!("dag_put acl {name}"))?;
         tracing::info!(name = %name, cid = %cid, "{}", crate::i18n::t("bootstrap-acl-published"));
@@ -559,7 +559,7 @@ async fn publish_groups(
 ) -> Result<HashMap<String, IpldLink>> {
     let mut grp_map: HashMap<String, IpldLink> = HashMap::new();
     for (name, members) in &cfg.grp {
-        let cid = kubo::dag_put(kubo_url, members)
+        let cid = content::dag_put(kubo_url, members)
             .await
             .with_context(|| format!("dag_put group {name}"))?;
         tracing::info!(name = %name, cid = %cid, "{}", crate::i18n::t("bootstrap-group-published"));
@@ -574,7 +574,7 @@ async fn publish_root_acl(cfg: &BootstrapRuntime, kubo_url: &str) -> Result<Opti
     for owner in cfg.grp.get("owners").into_iter().flatten() {
         root_acl.insert(owner.clone(), crate::acl::CapabilityEntry::from_caps(["*"]));
     }
-    let cid = kubo::dag_put(kubo_url, &root_acl)
+    let cid = content::dag_put(kubo_url, &root_acl)
         .await
         .context("dag_put root acl")?;
     tracing::info!(cid = %cid, "{}", crate::i18n::t("bootstrap-root-acl-published"));
@@ -587,14 +587,14 @@ async fn publish_root_acl(cfg: &BootstrapRuntime, kubo_url: &str) -> Result<Opti
 /// from Kubo and reconstructs the full bootstrap descriptor so it can be
 /// edited and re-bootstrapped with `ma --gen-root-cid`.
 pub async fn export_bootstrap_yaml(root_cid: &str, kubo_url: &str) -> Result<String> {
-    let manifest: RuntimeManifest = kubo::dag_get(kubo_url, root_cid)
+    let manifest: RuntimeManifest = content::dag_get(kubo_url, root_cid)
         .await
         .context("fetching root manifest")?;
 
     // Kinds: fetch each KindNode by CID.
     let mut kinds = BootstrapKindsDict::new();
     for (protocol, kind_link) in manifest.kinds.iter_protocols() {
-        let node: KindNode = kubo::dag_get(kubo_url, &kind_link.cid)
+        let node: KindNode = content::dag_get(kubo_url, &kind_link.cid)
             .await
             .with_context(|| format!("fetching kind {protocol}"))?;
         kinds.insert(
@@ -613,7 +613,7 @@ pub async fn export_bootstrap_yaml(root_cid: &str, kubo_url: &str) -> Result<Str
     // Entities: fetch each EntityNode and reconstruct inline descriptor.
     let mut entities: HashMap<String, BootstrapEntity> = HashMap::new();
     for (name, link) in &manifest.entities {
-        let node: EntityNode = kubo::dag_get(kubo_url, &link.cid)
+        let node: EntityNode = content::dag_get(kubo_url, &link.cid)
             .await
             .with_context(|| format!("fetching entity {name}"))?;
         entities.insert(
@@ -632,7 +632,7 @@ pub async fn export_bootstrap_yaml(root_cid: &str, kubo_url: &str) -> Result<Str
     // Named ACLs: fetch each AclMap by CID.
     let mut acls: HashMap<String, AclMap> = HashMap::new();
     for (name, link) in &manifest.acls {
-        let acl_map: AclMap = kubo::dag_get(kubo_url, &link.cid)
+        let acl_map: AclMap = content::dag_get(kubo_url, &link.cid)
             .await
             .with_context(|| format!("fetching acl {name}"))?;
         acls.insert(name.clone(), acl_map);
@@ -641,7 +641,7 @@ pub async fn export_bootstrap_yaml(root_cid: &str, kubo_url: &str) -> Result<Str
     // Named groups: fetch each flat DID list by CID.
     let mut grp: HashMap<String, Vec<String>> = HashMap::new();
     for (name, link) in &manifest.grp {
-        let members: Vec<String> = kubo::dag_get(kubo_url, &link.cid)
+        let members: Vec<String> = content::dag_get(kubo_url, &link.cid)
             .await
             .with_context(|| format!("fetching group {name}"))?;
         grp.insert(name.clone(), members);
@@ -650,7 +650,7 @@ pub async fn export_bootstrap_yaml(root_cid: &str, kubo_url: &str) -> Result<Str
     // Root transport-gate ACL.
     let acl: Option<AclMap> = if let Some(ref link) = manifest.acl {
         Some(
-            kubo::dag_get(kubo_url, &link.cid)
+            content::dag_get(kubo_url, &link.cid)
                 .await
                 .context("fetching root acl")?,
         )
@@ -736,7 +736,7 @@ pub async fn load_entities(args: LoadEntitiesArgs<'_>) -> (usize, Option<String>
         signing_key,
         resolver,
     } = args;
-    let mut manifest = match kubo::dag_get::<RuntimeManifest>(kubo_url, root_cid).await {
+    let mut manifest = match content::dag_get::<RuntimeManifest>(kubo_url, root_cid).await {
         Ok(m) => m,
         Err(e) => {
             tracing::error!(
@@ -800,9 +800,9 @@ pub async fn load_entities(args: LoadEntitiesArgs<'_>) -> (usize, Option<String>
 
     // Publish updated manifest and swap the local root pin. Remote publication
     // is handled by explicit `#root:publish` or the periodic republish task.
-    match kubo::dag_put(kubo_url, &manifest).await {
+    match content::dag_put(kubo_url, &manifest).await {
         Ok(new_root) => {
-            if let Err(e) = kubo::pin_update(kubo_url, root_cid, &new_root).await {
+            if let Err(e) = content::pin_update(kubo_url, root_cid, &new_root).await {
                 tracing::warn!(old = %root_cid, new = %new_root, error = %e, "{}", crate::i18n::t("bootstrap-lifecycle-manifest-pin-update-failed"));
             }
             tracing::info!(root_cid = %new_root, "{}", crate::i18n::t("bootstrap-lifecycle-manifest-published"));
@@ -822,7 +822,7 @@ async fn hydrate_kind_registry(
 ) -> usize {
     let mut loaded = 0usize;
     for (protocol, link) in manifest.kinds.iter_protocols() {
-        let raw_kind: KindNode = match kubo::dag_get(kubo_url, &link.cid).await {
+        let raw_kind: KindNode = match content::dag_get(kubo_url, &link.cid).await {
             Ok(k) => k,
             Err(e) => {
                 tracing::warn!(protocol = %protocol, cid = %link.cid, error = %e, "{}", crate::i18n::t("bootstrap-kind-registry-fetch-log-failed"));
@@ -857,7 +857,7 @@ async fn load_entity_and_kind(
     name: &str,
     link: &IpldLink,
 ) -> Option<(EntityNode, KindNode)> {
-    let node: EntityNode = match kubo::dag_get(kubo_url, &link.cid).await {
+    let node: EntityNode = match content::dag_get(kubo_url, &link.cid).await {
         Ok(n) => n,
         Err(e) => {
             tracing::warn!(
@@ -881,7 +881,7 @@ async fn load_entity_and_kind(
         return None;
     };
 
-    let raw_kind: KindNode = match kubo::dag_get(kubo_url, &kind_link.cid).await {
+    let raw_kind: KindNode = match content::dag_get(kubo_url, &kind_link.cid).await {
         Ok(k) => k,
         Err(e) => {
             tracing::warn!(
@@ -1027,7 +1027,7 @@ async fn load_initial_state(node: &EntityNode, kind_node: &KindNode, kubo_url: &
         return Vec::new();
     }
     match &node.state {
-        Some(link) => kubo::cat_bytes(kubo_url, &link.cid)
+        Some(link) => content::cat_bytes(kubo_url, &link.cid)
             .await
             .unwrap_or_default(),
         None => Vec::new(),
@@ -1053,7 +1053,7 @@ async fn persist_initialised_transition(
     if !initialised_changed && !state_changed {
         return None;
     }
-    match kubo::dag_put(args.kubo_url, &updated).await {
+    match content::dag_put(args.kubo_url, &updated).await {
         Ok(new_cid) => {
             tracing::debug!(name = %args.name, cid = %new_cid, "{}", crate::i18n::t("bootstrap-entity-lifecycle-updated"));
             Some(IpldLink::new(new_cid))
@@ -1100,7 +1100,7 @@ pub async fn save_all_entity_states(
                         tracing::warn!(name = %name, "{}", crate::i18n::t("bootstrap-entity-registry-not-in-manifest"));
                         continue;
                     };
-                    let mut entity_node: EntityNode = match kubo::dag_get(&kubo_url, &entity_link.cid).await {
+                    let mut entity_node: EntityNode = match content::dag_get(&kubo_url, &entity_link.cid).await {
                         Ok(n) => n,
                         Err(e) => {
                             tracing::warn!(name = %name, error = %e, "{}", crate::i18n::t("bootstrap-entity-state-update-fetch-failed"));
@@ -1127,7 +1127,7 @@ pub async fn save_all_entity_states(
                         }
                     }
 
-                    match kubo::dag_put(&kubo_url, &entity_node).await {
+                    match content::dag_put(&kubo_url, &entity_node).await {
                         Ok(new_cid) => {
                             tracing::info!(name = %name, cid = %new_cid, "{}", crate::i18n::t("bootstrap-entity-node-shutdown-updated"));
                             manifest
@@ -1249,9 +1249,13 @@ mod tests {
         let old_kind = kind_node("/ma/test/0.0.1", "bafyoldbehaviour");
         let new_kind = kind_node("/ma/test/0.0.1", "bafynewbehaviour");
         let custom_kind = kind_node("/ma/custom/0.0.1", "bafycustombehaviour");
-        let old_kind_cid = crate::kubo::dag_put(kubo.url(), &old_kind).await.unwrap();
-        let new_kind_cid = crate::kubo::dag_put(kubo.url(), &new_kind).await.unwrap();
-        let custom_kind_cid = crate::kubo::dag_put(kubo.url(), &custom_kind)
+        let old_kind_cid = crate::content::dag_put(kubo.url(), &old_kind)
+            .await
+            .unwrap();
+        let new_kind_cid = crate::content::dag_put(kubo.url(), &new_kind)
+            .await
+            .unwrap();
+        let custom_kind_cid = crate::content::dag_put(kubo.url(), &custom_kind)
             .await
             .unwrap();
         let state_cid = kubo.add_bytes(b"persisted-state".to_vec()).await;
@@ -1267,7 +1271,7 @@ mod tests {
             initialised: true,
             reload_error: None,
         };
-        let entity_cid = crate::kubo::dag_put(kubo.url(), &entity).await.unwrap();
+        let entity_cid = crate::content::dag_put(kubo.url(), &entity).await.unwrap();
         let mut manifest = RuntimeManifest {
             acl: None,
             acls: HashMap::new(),
@@ -1284,18 +1288,20 @@ mod tests {
         manifest
             .kinds
             .insert_protocol("/ma/custom/0.0.1", IpldLink::new(&custom_kind_cid));
-        let root_cid = crate::kubo::dag_put(kubo.url(), &manifest).await.unwrap();
+        let root_cid = crate::content::dag_put(kubo.url(), &manifest)
+            .await
+            .unwrap();
 
         let mut overlay = KindTree::default();
         overlay.insert_protocol("/ma/test/0.0.1", IpldLink::new(&new_kind_cid));
-        let kinds_cid = crate::kubo::dag_put(kubo.url(), &overlay).await.unwrap();
+        let kinds_cid = crate::content::dag_put(kubo.url(), &overlay).await.unwrap();
 
         let result = apply_kinds_overlay(&root_cid, &kinds_cid, kubo.url())
             .await
             .unwrap();
         assert_eq!(result.changed_protocols, vec!["/ma/test/0.0.1"]);
 
-        let updated: RuntimeManifest = crate::kubo::dag_get(kubo.url(), &result.root_cid)
+        let updated: RuntimeManifest = crate::content::dag_get(kubo.url(), &result.root_cid)
             .await
             .unwrap();
         assert_eq!(
@@ -1316,7 +1322,9 @@ mod tests {
                 .map(|link| link.cid.as_str()),
             Some(custom_kind_cid.as_str())
         );
-        let entity_after: EntityNode = crate::kubo::dag_get(kubo.url(), &entity_cid).await.unwrap();
+        let entity_after: EntityNode = crate::content::dag_get(kubo.url(), &entity_cid)
+            .await
+            .unwrap();
         assert_eq!(
             entity_after.state.map(|link| link.cid),
             Some(state_cid),
@@ -1330,8 +1338,8 @@ mod tests {
         let node = kind_node("/ma/node/0.0.1", "bafynodebehaviour");
         let mut avatar = kind_node("/ma/avatar/0.0.1", "bafyavatarbehaviour");
         avatar.extends = Some("/ma/node/0.0.1".to_string());
-        let node_cid = crate::kubo::dag_put(kubo.url(), &node).await.unwrap();
-        let avatar_cid = crate::kubo::dag_put(kubo.url(), &avatar).await.unwrap();
+        let node_cid = crate::content::dag_put(kubo.url(), &node).await.unwrap();
+        let avatar_cid = crate::content::dag_put(kubo.url(), &avatar).await.unwrap();
 
         let mut overlay = KindTree::default();
         overlay.insert_protocol("/ma/avatar/0.0.1", IpldLink::new(&avatar_cid));

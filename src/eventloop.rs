@@ -1238,7 +1238,7 @@ mod tests {
 
         let our_did = test_did(1);
         let kubo = MockKubo::start().await;
-        let root = crate::kubo::dag_put(kubo.url(), &RuntimeManifest::default())
+        let root = crate::content::dag_put(kubo.url(), &RuntimeManifest::default())
             .await
             .unwrap();
         let stats = Arc::new(RwLock::new(Stats {

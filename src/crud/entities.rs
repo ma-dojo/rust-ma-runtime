@@ -152,7 +152,7 @@ async fn handle_entity_get(
     let Some(link) = manifest.entities.get(name) else {
         return send_crud_error(message, reply_type, ctx, "entity-not-found").await;
     };
-    let entity: EntityNode = crate::kubo::dag_get(&ctx.kubo_rpc_url, &link.cid).await?;
+    let entity: EntityNode = crate::content::dag_get(&ctx.kubo_rpc_url, &link.cid).await?;
     send_crud_data_cbor(message, reply_type, ctx, &entity).await
 }
 
@@ -215,7 +215,7 @@ async fn resolve_kind_node_for_upsert(
     let Some(link) = manifest.kinds.get_protocol(entity_kind) else {
         return Ok(None);
     };
-    let raw_kind: crate::entity::KindNode = crate::kubo::dag_get(&ctx.kubo_rpc_url, &link.cid)
+    let raw_kind: crate::entity::KindNode = crate::content::dag_get(&ctx.kubo_rpc_url, &link.cid)
         .await
         .with_context(|| format!("fetching kind node for '{entity_kind}'"))?;
     let resolved = if raw_kind.extends.is_some() {
@@ -252,7 +252,7 @@ async fn handle_entity_upsert(
         return send_crud_i18n_error(message, reply_type, ctx, "cidv1-required").await;
     };
     let cid = cid.as_str();
-    let mut entity_node: EntityNode = crate::kubo::dag_get(&ctx.kubo_rpc_url, cid)
+    let mut entity_node: EntityNode = crate::content::dag_get(&ctx.kubo_rpc_url, cid)
         .await
         .with_context(|| format!("fetching entity node from {cid}"))?;
     // ACL gate: caller must hold the entity's kind protocol ID as a capability.
@@ -322,7 +322,7 @@ pub(super) async fn fetch_entity_node(ctx: &CrudHandlerCtx, name: &str) -> Resul
         .entities
         .get(name)
         .ok_or_else(|| anyhow!("entity not found: {name}"))?;
-    crate::kubo::dag_get(&ctx.kubo_rpc_url, &link.cid)
+    crate::content::dag_get(&ctx.kubo_rpc_url, &link.cid)
         .await
         .with_context(|| format!("fetching entity {name} from {}", link.cid))
 }
@@ -332,7 +332,7 @@ pub(super) async fn update_entity_node(
     name: &str,
     entity: &EntityNode,
 ) -> Result<String> {
-    let entity_cid = crate::kubo::dag_put(&ctx.kubo_rpc_url, entity)
+    let entity_cid = crate::content::dag_put(&ctx.kubo_rpc_url, entity)
         .await
         .with_context(|| format!("publishing updated entity {name}"))?;
     with_manifest_crud(ctx, |m| {
@@ -572,7 +572,7 @@ mod tests {
         let wasm_cid = kubo.add_bytes(wat::parse_str(GOOD_WAT).unwrap()).await;
         let kind = kind_node(&wasm_cid);
 
-        let open_acl_cid = crate::kubo::dag_put(kubo.url(), &AclMap::new())
+        let open_acl_cid = crate::content::dag_put(kubo.url(), &AclMap::new())
             .await
             .unwrap();
         let mut manifest = RuntimeManifest::default();
@@ -580,20 +580,22 @@ mod tests {
             .acls
             .insert("open".to_string(), IpldLink::new(open_acl_cid));
         for name in extra_acls {
-            let acl_cid = crate::kubo::dag_put(kubo.url(), &AclMap::new())
+            let acl_cid = crate::content::dag_put(kubo.url(), &AclMap::new())
                 .await
                 .unwrap();
             manifest
                 .acls
                 .insert((*name).to_string(), IpldLink::new(acl_cid));
         }
-        let entity_cid = crate::kubo::dag_put(kubo.url(), &entity_node("open"))
+        let entity_cid = crate::content::dag_put(kubo.url(), &entity_node("open"))
             .await
             .unwrap();
         manifest
             .entities
             .insert("room".to_string(), IpldLink::new(entity_cid));
-        let root_cid = crate::kubo::dag_put(kubo.url(), &manifest).await.unwrap();
+        let root_cid = crate::content::dag_put(kubo.url(), &manifest)
+            .await
+            .unwrap();
         (kind, root_cid)
     }
 
@@ -750,12 +752,12 @@ mod tests {
         async fn updated_entity_acl(&self) -> String {
             let updated_root = self.stats.read().await.root_cid.clone().unwrap();
             let updated_manifest: RuntimeManifest =
-                crate::kubo::dag_get(self.kubo.url(), &updated_root)
+                crate::content::dag_get(self.kubo.url(), &updated_root)
                     .await
                     .unwrap();
             let updated_link = updated_manifest.entities.get("room").unwrap();
             let updated_entity: EntityNode =
-                crate::kubo::dag_get(self.kubo.url(), &updated_link.cid)
+                crate::content::dag_get(self.kubo.url(), &updated_link.cid)
                     .await
                     .unwrap();
             updated_entity.acl

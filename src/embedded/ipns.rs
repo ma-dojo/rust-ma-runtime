@@ -312,6 +312,7 @@ pub fn validity_after_now(lifetime_hours: u64) -> OffsetDateTime {
 }
 
 /// Whether `candidate` should replace `current` (both verified records).
+#[allow(dead_code)] // used by the embedded network layer when merging DHT answers
 pub fn is_newer(candidate: &VerifiedIpnsRecord, current: &VerifiedIpnsRecord) -> bool {
     candidate.sequence > current.sequence
         || (candidate.sequence == current.sequence && candidate.validity < current.validity)

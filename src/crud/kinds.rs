@@ -62,7 +62,8 @@ pub(super) async fn handle_kinds_ns(
             let manifest = load_manifest(ctx).await?;
             match manifest.kinds.get_protocol(&protocol_id) {
                 Some(link) => {
-                    let kind: KindNode = crate::kubo::dag_get(&ctx.kubo_rpc_url, &link.cid).await?;
+                    let kind: KindNode =
+                        crate::content::dag_get(&ctx.kubo_rpc_url, &link.cid).await?;
                     send_crud_ok_yaml(message, reply_type, ctx, &kind).await
                 }
                 None => send_crud_error(message, reply_type, ctx, "kind-not-found").await,
@@ -97,8 +98,8 @@ async fn upsert_kind(
     reply_type: &str,
     ctx: &CrudHandlerCtx,
 ) -> Result<()> {
-    let cid = crate::kubo::dag_resolve(&ctx.kubo_rpc_url, raw).await?;
-    let mut raw_kind: KindNode = match crate::kubo::dag_get(&ctx.kubo_rpc_url, &cid).await {
+    let cid = crate::content::dag_resolve(&ctx.kubo_rpc_url, raw).await?;
+    let mut raw_kind: KindNode = match crate::content::dag_get(&ctx.kubo_rpc_url, &cid).await {
         Ok(kind) => kind,
         Err(err) => {
             tracing::warn!(
@@ -199,9 +200,9 @@ async fn apply_kinds_tree(
     // so each transition logs elapsed time: a timeout should say where it went.
     let started = std::time::Instant::now();
     tracing::info!(from = %message.from, reference = %raw, "kinds tree overlay requested");
-    let cid = crate::kubo::dag_resolve(&ctx.kubo_rpc_url, raw).await?;
+    let cid = crate::content::dag_resolve(&ctx.kubo_rpc_url, raw).await?;
     tracing::info!(from = %message.from, cid = %cid, elapsed_ms = started.elapsed().as_millis(), "kinds tree overlay resolved");
-    let overlay: KindTree = crate::kubo::dag_get(&ctx.kubo_rpc_url, &cid)
+    let overlay: KindTree = crate::content::dag_get(&ctx.kubo_rpc_url, &cid)
         .await
         .with_context(|| format!("fetching kinds tree '{cid}'"))?;
     tracing::info!(

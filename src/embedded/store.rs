@@ -16,6 +16,7 @@ use cid::multihash::Multihash;
 use cid::Cid;
 use sha2::{Digest, Sha256};
 
+use super::limits::Limits;
 use super::{ipns, unixfs};
 
 /// DAG-CBOR multicodec.
@@ -26,11 +27,19 @@ const MULTIHASH_SHA2_256: u64 = 0x12;
 
 pub struct BlockStore {
     root: PathBuf,
+    limits: Limits,
     pins: Mutex<BTreeSet<String>>,
+    used_bytes: Mutex<u64>,
 }
 
 impl BlockStore {
+    /// Open a store with the default [`Limits`].
+    #[allow(dead_code)] // used by the embedded network layer and tests
     pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
+        Self::open_with_limits(root, Limits::default())
+    }
+
+    pub fn open_with_limits(root: impl Into<PathBuf>, limits: Limits) -> Result<Self> {
         let root = root.into();
         fs::create_dir_all(root.join("blocks")).with_context(|| {
             format!("creating block directory {}", root.join("blocks").display())
@@ -38,14 +47,26 @@ impl BlockStore {
         fs::create_dir_all(root.join("ipns"))
             .with_context(|| format!("creating IPNS directory {}", root.join("ipns").display()))?;
         let pins = read_pin_file(&root)?;
+        let used_bytes = block_dir_bytes(&root)?;
         Ok(Self {
             root,
+            limits,
             pins: Mutex::new(pins),
+            used_bytes: Mutex::new(used_bytes),
         })
     }
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    pub const fn limits(&self) -> &Limits {
+        &self.limits
+    }
+
+    /// Bytes currently occupied by blocks on disk.
+    pub fn used_bytes(&self) -> u64 {
+        *self.used_bytes.lock().expect("used-bytes lock poisoned")
     }
 
     fn block_path(&self, hash: &Multihash<64>) -> PathBuf {
@@ -66,33 +87,92 @@ impl BlockStore {
         let tmp = path.with_extension("tmp");
         fs::write(&tmp, bytes).with_context(|| format!("writing block {}", tmp.display()))?;
         fs::rename(&tmp, &path).with_context(|| format!("committing block {}", path.display()))?;
+        {
+            let mut used = self.used_bytes.lock().expect("used-bytes lock poisoned");
+            *used = used.saturating_add(bytes.len() as u64);
+        }
         Ok(())
     }
 
-    /// Store `bytes` under a CID with `codec` and return the CID string.
-    pub fn put_block(&self, bytes: &[u8], codec: u64) -> Result<String> {
+    /// Reserve room for a new block, reclaiming unreachable blocks if needed.
+    fn ensure_capacity(&self, incoming: u64) -> Result<()> {
+        let limit = self.limits.max_store_bytes;
+        if self.used_bytes().saturating_add(incoming) <= limit {
+            return Ok(());
+        }
+        let _ = self.gc();
+        let used = self.used_bytes();
+        if used.saturating_add(incoming) <= limit {
+            return Ok(());
+        }
+        bail!(
+            "block store is full: {used} bytes used, adding {incoming} would exceed the {limit}-byte limit"
+        );
+    }
+
+    fn store_block(&self, bytes: &[u8], codec: u64) -> Result<String> {
+        if bytes.len() as u64 > self.limits.max_store_block_bytes {
+            bail!(
+                "block of {} bytes exceeds the {}-byte store limit",
+                bytes.len(),
+                self.limits.max_store_block_bytes
+            );
+        }
         let digest = Sha256::digest(bytes);
         let hash = Multihash::<64>::wrap(MULTIHASH_SHA2_256, &digest)
             .map_err(|e| anyhow!("failed to build multihash: {e}"))?;
         let cid = Cid::new_v1(codec, hash);
-        self.write_block_file(&hash, bytes)?;
+        if !self.block_path(&hash).exists() {
+            self.ensure_capacity(bytes.len() as u64)?;
+            self.write_block_file(&hash, bytes)?;
+        }
         Ok(cid.to_string())
+    }
+
+    /// Store `bytes` under a CID with `codec` and return the CID string.
+    pub fn put_block(&self, bytes: &[u8], codec: u64) -> Result<String> {
+        self.store_block(bytes, codec)
     }
 
     /// Store `bytes` as a `UnixFS` file, matching Kubo's default `ipfs add`
     /// profile (`dag-pb`, `CIDv0`).
     pub fn put_unixfs_file(&self, bytes: &[u8]) -> Result<String> {
         let block = unixfs::encode_file(bytes);
+        if block.len() as u64 > self.limits.max_store_block_bytes {
+            bail!(
+                "UnixFS block of {} bytes exceeds the {}-byte store limit",
+                block.len(),
+                self.limits.max_store_block_bytes
+            );
+        }
         let digest = Sha256::digest(&block);
         let hash = Multihash::<64>::wrap(MULTIHASH_SHA2_256, &digest)
             .map_err(|e| anyhow!("failed to build multihash: {e}"))?;
         let cid = Cid::new_v0(hash).map_err(|e| anyhow!("failed to build CIDv0: {e}"))?;
-        self.write_block_file(&hash, &block)?;
+        if !self.block_path(&hash).exists() {
+            self.ensure_capacity(block.len() as u64)?;
+            self.write_block_file(&hash, &block)?;
+        }
         Ok(cid.to_string())
     }
 
     pub fn has_block(&self, cid: &Cid) -> bool {
         self.block_path(cid.hash()).exists()
+    }
+
+    /// Whether this block may be served to a remote peer.
+    ///
+    /// With the default `serve_pinned_only` policy only blocks reachable from
+    /// a pinned root are served; anything merely cached is not offered.
+    #[allow(dead_code)] // enforced by the embedded network layer
+    pub fn is_servable(&self, cid: &Cid) -> bool {
+        if !self.has_block(cid) {
+            return false;
+        }
+        if !self.limits.serve_pinned_only {
+            return true;
+        }
+        self.reachable_from_pins().contains(cid.hash())
     }
 
     pub fn get_block(&self, cid: &Cid) -> Result<Vec<u8>> {
@@ -162,25 +242,7 @@ impl BlockStore {
     /// Remove every block not reachable from a pinned root. Returns the number
     /// of blocks deleted.
     pub fn gc(&self) -> Result<usize> {
-        let roots = self.pins();
-        let mut reachable: HashSet<Multihash<64>> = HashSet::new();
-        let mut queue: VecDeque<Cid> = VecDeque::new();
-        for root in &roots {
-            if let Ok(cid) = Cid::try_from(root.as_str()) {
-                queue.push_back(cid);
-            }
-        }
-        while let Some(cid) = queue.pop_front() {
-            if !reachable.insert(*cid.hash()) {
-                continue;
-            }
-            let Ok(bytes) = self.get_block(&cid) else {
-                continue;
-            };
-            for child in child_cids(cid.codec(), &bytes) {
-                queue.push_back(child);
-            }
-        }
+        let reachable = self.reachable_from_pins();
 
         let mut removed = 0usize;
         let blocks_dir = self.root.join("blocks");
@@ -207,7 +269,32 @@ impl BlockStore {
                 }
             }
         }
+        let used = block_dir_bytes(&self.root)?;
+        *self.used_bytes.lock().expect("used-bytes lock poisoned") = used;
         Ok(removed)
+    }
+
+    /// Every block hash reachable from the pinned roots.
+    fn reachable_from_pins(&self) -> HashSet<Multihash<64>> {
+        let mut reachable: HashSet<Multihash<64>> = HashSet::new();
+        let mut queue: VecDeque<Cid> = VecDeque::new();
+        for root in self.pins() {
+            if let Ok(cid) = Cid::try_from(root.as_str()) {
+                queue.push_back(cid);
+            }
+        }
+        while let Some(cid) = queue.pop_front() {
+            if !reachable.insert(*cid.hash()) {
+                continue;
+            }
+            let Ok(bytes) = self.get_block(&cid) else {
+                continue;
+            };
+            for child in child_cids(cid.codec(), &bytes) {
+                queue.push_back(child);
+            }
+        }
+        reachable
     }
 
     // ── Local IPNS records ──────────────────────────────────────────────────
@@ -266,6 +353,25 @@ fn child_cids(codec: u64, bytes: &[u8]) -> Vec<Cid> {
         ),
         _ => Vec::new(),
     }
+}
+
+fn block_dir_bytes(root: &Path) -> Result<u64> {
+    let mut total = 0u64;
+    let blocks_dir = root.join("blocks");
+    if !blocks_dir.is_dir() {
+        return Ok(0);
+    }
+    for shard in fs::read_dir(&blocks_dir).context("reading blocks directory")? {
+        let shard = shard.context("reading block shard")?;
+        if !shard.path().is_dir() {
+            continue;
+        }
+        for entry in fs::read_dir(shard.path()).context("reading block shard")? {
+            let entry = entry.context("reading block entry")?;
+            total = total.saturating_add(entry.metadata().map_or(0, |meta| meta.len()));
+        }
+    }
+    Ok(total)
 }
 
 fn read_pin_file(root: &Path) -> Result<BTreeSet<String>> {

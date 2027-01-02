@@ -13,7 +13,6 @@ use anyhow::{anyhow, Context, Result};
 use cid::Cid;
 use clap::Parser;
 use ma_core::config::{Config, MaArgs};
-use ma_core::ipfs::IpfsDidPublisher;
 use ma_core::{ipns_from_secret, Ipld, INBOX_PROTOCOL_ID, IPFS_PROTOCOL_ID};
 use noyalib::compat::serde_yaml;
 use tracing::{error, info, warn};
@@ -25,7 +24,7 @@ use crate::startup::{
     select_status_bind, should_generate_headless_config,
 };
 use crate::{
-    acl, bootstrap, crud, entity, eventloop, i18n, ipfs, kubo, manifest, plugin, republish,
+    acl, bootstrap, content, crud, entity, eventloop, i18n, ipfs, manifest, plugin, republish,
     schedule, scheduler_actor, status,
 };
 
@@ -51,11 +50,11 @@ pub fn generate_and_persist_headless_config(ma_args: &MaArgs) -> Result<()> {
     Ok(())
 }
 
-/// Waits for the Kubo RPC API at `kubo_rpc_url` to become reachable.
+/// Waits for the content backend (embedded node or Kubo RPC) to become reachable.
 async fn wait_for_kubo_ready(kubo_rpc_url: &str, context_msg: &'static str) -> Result<()> {
-    let publisher = IpfsDidPublisher::new(kubo_rpc_url)
-        .with_context(|| format!("invalid kubo_rpc_url: {kubo_rpc_url}"))?;
-    publisher.wait_until_ready(10).await.context(context_msg)?;
+    crate::content::wait_until_ready(kubo_rpc_url, 10)
+        .await
+        .context(context_msg)?;
     Ok(())
 }
 
@@ -470,7 +469,7 @@ async fn populate_acl_and_group_caches(
         return manifest_owners;
     };
     let manifest: Result<entity::RuntimeManifest, _> =
-        kubo::dag_get(&config.kubo_rpc_url, rc).await;
+        content::dag_get(&config.kubo_rpc_url, rc).await;
     let m = match manifest {
         Ok(m) => m,
         Err(e) => {
@@ -496,7 +495,7 @@ async fn populate_acl_and_group_caches(
     // "owners" is one ordinary entry here, no special resolution.
     let mut group_entries = Vec::new();
     for (name, link) in &m.grp {
-        match kubo::dag_get::<Vec<String>>(&config.kubo_rpc_url, &link.cid).await {
+        match content::dag_get::<Vec<String>>(&config.kubo_rpc_url, &link.cid).await {
             Ok(members) => {
                 info!(name = %name, cid = %link.cid, "{}", i18n::t("boot-group-loaded-into-cache"));
                 group_entries.push((name.clone(), members));
@@ -650,7 +649,7 @@ async fn reconcile_owners_into_manifest(
     if merged_owners.is_empty() {
         return;
     }
-    let owners_cid = match kubo::dag_put(&config.kubo_rpc_url, &merged_owners).await {
+    let owners_cid = match content::dag_put(&config.kubo_rpc_url, &merged_owners).await {
         Ok(cid) => cid,
         Err(e) => {
             warn!(error = %e, "failed to publish reconciled owners list at startup");
@@ -794,7 +793,7 @@ async fn populate_default_config_root(
         warn!("{}", i18n::t("boot-no-root-entity"));
         return;
     };
-    match kubo::dag_get::<entity::RuntimeManifest>(kubo_rpc_url, &root_cid).await {
+    match content::dag_get::<entity::RuntimeManifest>(kubo_rpc_url, &root_cid).await {
         Ok(manifest) if manifest.config.contains_key("root") => {
             return;
         }
@@ -926,6 +925,9 @@ impl Boot {
             .and_then(serde_yaml::value::Value::as_bool)
             .unwrap_or(true);
 
+        // Install the content backend before any content operation runs.
+        crate::content::install_backend_from_config(&config)?;
+
         Ok(Self {
             cli,
             config,
@@ -1043,13 +1045,12 @@ impl Boot {
             .context("failed to derive runtime signing key")?;
         let resolve_timeout_secs =
             crate::startup::get_u64_setting(&self.config, "did_resolve_attempt_timeout_secs", 60);
-        let kubo_resolver: Arc<ma_core::KuboDidResolver> =
-            Arc::new(ma_core::KuboDidResolver::with_timeout(
-                self.config.kubo_rpc_url.clone(),
-                Duration::from_secs(resolve_timeout_secs.max(1)),
-            ));
-        let resolver: Arc<dyn ma_core::DidDocumentResolver> = kubo_resolver.clone();
-        let refresh_resolver: Arc<dyn ma_core::DidDocumentResolver> = kubo_resolver;
+        let resolver_impl = Arc::new(crate::content::DidResolver::new(
+            self.config.kubo_rpc_url.clone(),
+            Duration::from_secs(resolve_timeout_secs.max(1)),
+        ));
+        let resolver: Arc<dyn ma_core::DidDocumentResolver> = resolver_impl.clone();
+        let refresh_resolver: Arc<dyn ma_core::DidDocumentResolver> = resolver_impl;
         let shared_resolver = Arc::new(crate::doccache::RuntimeDidResolver::new(
             resolver,
             refresh_resolver,

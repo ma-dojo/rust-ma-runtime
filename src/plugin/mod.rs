@@ -23,7 +23,7 @@ use tokio::sync::{
 };
 use tracing::{debug, error, info, warn};
 
-use crate::kubo::cat_bytes;
+use crate::content::cat_bytes;
 use crate::manifest::ManifestWriter;
 
 use crate::entity::{
@@ -797,7 +797,7 @@ impl EntityPlugin {
     ) {
         let mut backoff = std::time::Duration::from_secs(1);
         loop {
-            match crate::kubo::ipfs_add_bytes_unpinned(&kubo_url, state_bytes.clone()).await {
+            match crate::content::ipfs_add_bytes_unpinned(&kubo_url, state_bytes.clone()).await {
                 Ok(cid) => match manifest_writer.set_entity_state(&self.fragment, &cid).await {
                     Ok(root_cid) => {
                         self.mark_saved(state_bytes);
@@ -867,7 +867,7 @@ impl EntityPlugin {
         };
 
         if let Some(bytes) = pending {
-            let cid = crate::kubo::ipfs_add_bytes_unpinned(kubo_url, bytes.clone())
+            let cid = crate::content::ipfs_add_bytes_unpinned(kubo_url, bytes.clone())
                 .await
                 .map_err(|e| anyhow!("ipfs_add for '{}' state: {e}", self.fragment))?;
             self.mark_saved(bytes);
@@ -903,7 +903,7 @@ impl EntityPlugin {
         };
 
         if let Some(bytes) = pending {
-            let cid = crate::kubo::ipfs_add_bytes_unpinned(kubo_url, bytes.clone())
+            let cid = crate::content::ipfs_add_bytes_unpinned(kubo_url, bytes.clone())
                 .await
                 .map_err(|e| anyhow!("ipfs_add for '{}' shutdown state: {e}", self.fragment))?;
             self.mark_saved(bytes);

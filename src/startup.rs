@@ -17,7 +17,7 @@ pub async fn materialise_plugin_envelope_queue_capacity(
     kubo_url: &str,
     root_cid: &str,
 ) -> Result<(String, usize)> {
-    let mut manifest: crate::entity::RuntimeManifest = crate::kubo::dag_get(kubo_url, root_cid)
+    let mut manifest: crate::entity::RuntimeManifest = crate::content::dag_get(kubo_url, root_cid)
         .await
         .context("loading manifest for plugin envelope queue capacity")?;
     let capacity = crate::crud::config::plugin_envelope_queue_capacity(
@@ -34,8 +34,8 @@ pub async fn materialise_plugin_envelope_queue_capacity(
         "plugin_envelope_queue_capacity".to_string(),
         serde_yaml::Value::from(capacity as u64),
     );
-    let new_root_cid = crate::kubo::dag_put(kubo_url, &manifest).await?;
-    if let Err(error) = crate::kubo::pin_update(kubo_url, root_cid, &new_root_cid).await {
+    let new_root_cid = crate::content::dag_put(kubo_url, &manifest).await?;
+    if let Err(error) = crate::content::pin_update(kubo_url, root_cid, &new_root_cid).await {
         tracing::warn!(
             old = %root_cid,
             new = %new_root_cid,
@@ -619,7 +619,9 @@ mod tests {
     async fn materialises_default_plugin_envelope_queue_capacity() {
         let kubo = crate::testkubo::MockKubo::start().await;
         let manifest = crate::entity::RuntimeManifest::default();
-        let root_cid = crate::kubo::dag_put(kubo.url(), &manifest).await.unwrap();
+        let root_cid = crate::content::dag_put(kubo.url(), &manifest)
+            .await
+            .unwrap();
 
         let (new_root_cid, capacity) =
             super::materialise_plugin_envelope_queue_capacity(kubo.url(), &root_cid)
@@ -632,7 +634,7 @@ mod tests {
         );
         assert_ne!(new_root_cid, root_cid);
         let updated: crate::entity::RuntimeManifest =
-            crate::kubo::dag_get(kubo.url(), &new_root_cid)
+            crate::content::dag_get(kubo.url(), &new_root_cid)
                 .await
                 .unwrap();
         assert_eq!(
@@ -652,7 +654,9 @@ mod tests {
             "plugin_envelope_queue_capacity".to_string(),
             serde_yaml::Value::from(7),
         );
-        let root_cid = crate::kubo::dag_put(kubo.url(), &manifest).await.unwrap();
+        let root_cid = crate::content::dag_put(kubo.url(), &manifest)
+            .await
+            .unwrap();
         let (unchanged_root, capacity) =
             super::materialise_plugin_envelope_queue_capacity(kubo.url(), &root_cid)
                 .await
@@ -664,7 +668,9 @@ mod tests {
             "plugin_envelope_queue_capacity".to_string(),
             serde_yaml::Value::from(0),
         );
-        let invalid_root = crate::kubo::dag_put(kubo.url(), &manifest).await.unwrap();
+        let invalid_root = crate::content::dag_put(kubo.url(), &manifest)
+            .await
+            .unwrap();
         assert!(
             super::materialise_plugin_envelope_queue_capacity(kubo.url(), &invalid_root)
                 .await

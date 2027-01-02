@@ -225,7 +225,7 @@ pub async fn fetch_public_plugin_config(
         .clone()
         .ok_or_else(|| anyhow!("no manifest root CID available"))?;
     let manifest: crate::entity::RuntimeManifest =
-        crate::kubo::dag_get(kubo_url, &root_cid).await?;
+        crate::content::dag_get(kubo_url, &root_cid).await?;
     let cfg = shared_config.read().await;
     Ok(public_plugin_config(&manifest, &cfg))
 }

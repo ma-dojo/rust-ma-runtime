@@ -64,13 +64,13 @@ async fn load_entity_node_for_update(
         .clone()
         .ok_or_else(|| anyhow!("no manifest root CID available"))?;
     let manifest: crate::entity::RuntimeManifest =
-        crate::kubo::dag_get(&ctx.kubo_rpc_url, &root_cid).await?;
+        crate::content::dag_get(&ctx.kubo_rpc_url, &root_cid).await?;
     let link = manifest
         .entities
         .get(fragment)
         .ok_or_else(|| anyhow!("entity '{fragment}' is not in the manifest"))?;
     let mut node: crate::entity::EntityNode =
-        crate::kubo::dag_get(&ctx.kubo_rpc_url, &link.cid).await?;
+        crate::content::dag_get(&ctx.kubo_rpc_url, &link.cid).await?;
     node.behaviour = behaviour_cid.map(IpldLink::new);
     Ok(node)
 }
@@ -871,7 +871,7 @@ mod tests {
 
     async fn build_scheduler_help_fixture() -> SchedulerHelpFixture {
         let kubo = MockKubo::start().await;
-        let initial_root = crate::kubo::dag_put(kubo.url(), &RuntimeManifest::default())
+        let initial_root = crate::content::dag_put(kubo.url(), &RuntimeManifest::default())
             .await
             .unwrap();
         let stats = Arc::new(RwLock::new(Stats {
