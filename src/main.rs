@@ -14,6 +14,7 @@ mod ipfs;
 mod kubo;
 mod logging;
 mod manifest;
+mod pinning;
 mod plugin;
 mod republish;
 mod routing;
@@ -24,6 +25,9 @@ mod status;
 
 #[cfg(test)]
 mod testkubo;
+
+#[cfg(test)]
+mod testpinning;
 
 use anyhow::Result;
 use boot::{Boot, Cli};

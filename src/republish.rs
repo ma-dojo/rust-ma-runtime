@@ -92,15 +92,11 @@ async fn publish_current_root(
 /// Failures are logged and never fail the publication.
 async fn pin_runtime_root(context: &PeriodicDidPublishContext, latest_root_cid: &str) {
     let config = context.shared_config.read().await;
-    let remote_pin = crate::bootstrap::runtime_remote_pin_config(&config);
+    let remote_pin = crate::bootstrap::runtime_remote_pin_target(&config);
     drop(config);
     match tokio::time::timeout(
         context.timeout,
-        crate::bootstrap::replace_remote_root_pin(
-            &context.kubo_url,
-            remote_pin.as_ref(),
-            latest_root_cid,
-        ),
+        crate::bootstrap::replace_remote_root_pin(remote_pin.as_ref(), latest_root_cid),
     )
     .await
     {
@@ -164,7 +160,7 @@ async fn publish_did_document(
     ipns_key: Vec<u8>,
 ) -> bool {
     let config = context.shared_config.read().await;
-    let remote_pin = crate::bootstrap::runtime_did_remote_pin_config(&config);
+    let remote_pin = crate::bootstrap::runtime_did_remote_pin_target(&config);
     drop(config);
     let publish = tokio::time::timeout(
         context.timeout,

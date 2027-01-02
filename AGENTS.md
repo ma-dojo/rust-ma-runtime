@@ -55,8 +55,13 @@ A minimal status HTTP server runs on `127.0.0.1:5003` (configurable).
   a libp2p peer speaking Bitswap (`/ipfs/bitswap/1.2.0`) and the Kademlia DHT
   (`/ipfs/kad/1.0.0`). `ipfs_backend: kubo` keeps proxying every content
   operation to the Kubo RPC API at `kubo_rpc_url` (default
-  `http://127.0.0.1:5001`), which is also the only mode that uses remote
-  pinning services. There is no HTTP gateway in the runtime or in ma-core;
+  `http://127.0.0.1:5001`). Remote pinning works in both modes
+  (`src/pinning.rs`): the `kubo` backend delegates to a service registered in
+  Kubo by name, while the `embedded` backend speaks the IPFS Pinning Service
+  API (PSA) directly using `pin_remote_api_url` and `pin_remote_api_secret`
+  from `config.extra`. Both share one inline, name-scoped reconcile policy
+  (dated managed name, `<name>~new` in-flight cleanup, confirm before removing
+  stale records). There is no HTTP gateway in the runtime or in ma-core;
   `src/kubo.rs` is thin glue over Kubo RPC for the raw DAG block operations
   (`dag_put`, `dag_get`, pin management) that ma-core does not re-export.
   **Embedded mode never calls the Kubo RPC API**, not even as a fallback when
@@ -284,6 +289,8 @@ These live in `config.extra` (plain YAML keys in `ma.yaml`):
 | `embedded_dht_mode` | string | `client` | `client` or `server` |
 | `embedded_bootstrap_peers` | list of multiaddrs | none | Extra peers to dial and use for DHT bootstrapping, added to the public `bootstrap.libp2p.io` peers; `[]` adds none (the public peers remain) |
 | `embedded_swarm_port` | u16 | `0` (dial-only) | TCP port to listen on for IPFS peers, e.g. `4011` (avoid Kubo's `4001`) |
+| `pin_remote_api_url` | string | none | Pinning Service API endpoint for remote pinning when the embedded backend is active (e.g. `https://api.pinata.cloud/psa`) |
+| `pin_remote_api_secret` | string | none | Bearer token for `pin_remote_api_url`; never exposed via CRUD |
 
 ### Config key categories
 

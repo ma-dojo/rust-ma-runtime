@@ -1108,8 +1108,10 @@ the filename stem and the entry in `BUNDLED_LANGS`.
   DID-document publish requests try to move the local pin from the old resolved
   CID to the newly published CID, but pin cleanup failures do not fail the
   publish. When remote pinning is configured, documents published by a current
-  `/grp/owners` member are also mirrored through Kubo's configured remote
-  pinning service. Their pin name is
+  `/grp/owners` member are also mirrored to the configured remote pinning
+  service — a service registered in Kubo for the `kubo` backend, or the IPFS
+  Pinning Service API endpoint from `pin_remote_api_url` /
+  `pin_remote_api_secret` for the `embedded` backend. Their pin name is
   `ma-agent-<first-16-hex-of-blake3(owner-IPNS)>-YYYY-MM-DD`, the same short
   identity digest used for the agent's Kubo IPNS key alias. Managed names carry
   the UTC date, giving one backup per day; within a day each republish replaces

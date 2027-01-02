@@ -21,6 +21,8 @@ use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::sync::{Semaphore, SemaphorePermit};
 
+use crate::pinning::RemotePin;
+
 const MAX_CONCURRENT_KUBO_REQUESTS: usize = 16;
 const KUBO_PERMIT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -164,19 +166,13 @@ struct RemotePinListEntry {
     cid_lower: String,
 }
 
-/// One remote-pin record as reported by the pinning service.
-struct RemotePin {
-    name: String,
-    cid: String,
-}
-
 /// List every remote pin on `service`.
 ///
 /// Kubo's `name` filter is not consistently an exact match across pinning
 /// services, and the runtime needs the whole picture anyway (managed name,
 /// in-flight name, undated names from earlier builds), so the caller filters
 /// locally.
-async fn list_remote_pins(kubo_url: &str, service: &str) -> Result<Vec<RemotePin>> {
+pub(crate) async fn list_remote_pins(kubo_url: &str, service: &str) -> Result<Vec<RemotePin>> {
     let _permit = acquire_request_permit("pin/remote/ls").await?;
     let base = kubo_url.trim_end_matches('/');
     let url = format!("{base}/api/v0/pin/remote/ls");
@@ -211,6 +207,7 @@ async fn list_remote_pins(kubo_url: &str, service: &str) -> Result<Vec<RemotePin
             pins.push(RemotePin {
                 name: pin_name,
                 cid,
+                request_id: None,
             });
         }
     }
@@ -222,7 +219,11 @@ async fn list_remote_pins(kubo_url: &str, service: &str) -> Result<Vec<RemotePin
 /// Both `cid` and `name` are sent: Kubo removes every record matching the
 /// supplied filters, so omitting `name` would also delete a sibling pin (root,
 /// DID, owner document) that happens to hold the same CID.
-async fn remove_remote_pin(kubo_url: &str, service: &str, pin: &RemotePin) -> Result<()> {
+pub(crate) async fn remove_remote_pin(
+    kubo_url: &str,
+    service: &str,
+    pin: &RemotePin,
+) -> Result<()> {
     let _permit = acquire_request_permit("pin/remote/rm").await?;
     let base = kubo_url.trim_end_matches('/');
     let url = format!("{base}/api/v0/pin/remote/rm");
@@ -246,27 +247,18 @@ async fn remove_remote_pin(kubo_url: &str, service: &str, pin: &RemotePin) -> Re
     ))
 }
 
-/// The undated base of a dated managed name, e.g. `ma-runtime-sky-root` for
-/// `ma-runtime-sky-root-2026-11-03`. Also strips ma-core's `~new` suffix.
-fn dated_base(name: &str) -> Option<&str> {
-    let name = name.strip_suffix("~new").unwrap_or(name);
-    let (base, day) = name.rsplit_once('-')?;
-    let (base, month) = base.rsplit_once('-')?;
-    let (base, year) = base.rsplit_once('-')?;
-    [year, month, day]
-        .iter()
-        .zip([4, 2, 2])
-        .all(|(part, len)| part.len() == len && part.chars().all(|c| c.is_ascii_digit()))
-        .then_some(base)
-}
-
 /// Pin `cid` under `name` on `service`, waiting for the service to accept the
 /// request. An already-existing pin is treated as success.
 ///
 /// This deliberately does not use `background=true`: the reconcile removes the
 /// previous record afterwards, so the fresh record must exist before that
 /// happens.
-async fn add_remote_pin(kubo_url: &str, service: &str, name: &str, cid: &str) -> Result<()> {
+pub(crate) async fn add_remote_pin(
+    kubo_url: &str,
+    service: &str,
+    name: &str,
+    cid: &str,
+) -> Result<()> {
     let _permit = acquire_request_permit("pin/remote/add").await?;
     let base = kubo_url.trim_end_matches('/');
     let url = format!("{base}/api/v0/pin/remote/add");
@@ -295,125 +287,6 @@ async fn add_remote_pin(kubo_url: &str, service: &str, name: &str, cid: &str) ->
     Err(anyhow!(
         "pin/remote/add {cid} to {service} as {name} failed: {body}"
     ))
-}
-
-/// How many times to re-list after an add before concluding the service has
-/// not surfaced the fresh pin yet.
-const REMOTE_PIN_CONFIRM_ATTEMPTS: usize = 3;
-const REMOTE_PIN_CONFIRM_DELAY: Duration = Duration::from_secs(1);
-
-/// Whether `pin` belongs to the managed pin named `name`.
-///
-/// `undated` is the same pin's base name: builds before the daily naming scheme
-/// was restored wrote undated records, and those are cleaned up here. Other
-/// dates are deliberately not included — they are previous days' backups.
-fn belongs_to_managed_pin(
-    name: &str,
-    in_flight: &str,
-    undated: Option<&str>,
-    pin: &RemotePin,
-) -> bool {
-    if pin.name == name || pin.name == in_flight {
-        return true;
-    }
-    undated.is_some_and(|base| pin.name == base || pin.name.strip_suffix("~new") == Some(base))
-}
-
-/// Re-list after an add until the fresh record is visible.
-///
-/// Even a synchronous `pin/remote/add` can be reported by the service slightly
-/// after the request returns, so the reconcile confirms the record before it
-/// removes anything.
-async fn confirm_remote_pin(
-    kubo_url: &str,
-    service: &str,
-    name: &str,
-    cid: &str,
-) -> Result<Vec<RemotePin>> {
-    let mut pins = list_remote_pins(kubo_url, service).await?;
-    for _ in 1..REMOTE_PIN_CONFIRM_ATTEMPTS {
-        if pins.iter().any(|pin| pin.name == name && pin.cid == cid) {
-            break;
-        }
-        tokio::time::sleep(REMOTE_PIN_CONFIRM_DELAY).await;
-        pins = list_remote_pins(kubo_url, service).await?;
-    }
-    Ok(pins)
-}
-
-/// Ensure `cid` is pinned under the managed `name` and, when `overwrite` is
-/// set, remove every other record belonging to that managed pin.
-///
-/// Managed names carry today's UTC date. Within that name, `name` and ma-core's
-/// in-flight `<name>~new` are reconciled to the fresh CID; records under other
-/// dates are left alone because they are earlier daily backups. Undated records
-/// written by builds before the daily scheme was restored are removed too.
-/// Removal is always scoped to the record's own name, so a sibling managed pin
-/// (root, DID, owner document) that happens to hold the same CID is preserved.
-///
-/// Nothing is removed until the fresh CID is confirmed on the service. A
-/// background pin request can be accepted long before it is listed, and
-/// deleting the previous record first would leave the managed pin missing. If
-/// the fresh CID never surfaces, any existing record that already holds it is
-/// kept and stale cleanup is skipped for this pass.
-///
-/// The reconcile runs inline rather than as a detached ma-core job: a runtime
-/// that restarts before the background task finishes would otherwise add one
-/// pin per start and never remove the previous one. The pin is only added when
-/// the managed name does not already hold `cid`, which avoids the
-/// duplicate-object churn on every restart and republication.
-pub async fn replace_named_remote_pin(
-    kubo_url: &str,
-    service: &str,
-    name: &str,
-    cid: &str,
-    overwrite: bool,
-) -> Result<usize> {
-    let pins = list_remote_pins(kubo_url, service).await?;
-    let pins = if pins.iter().any(|pin| pin.name == name && pin.cid == cid) {
-        pins
-    } else {
-        add_remote_pin(kubo_url, service, name, cid).await?;
-        confirm_remote_pin(kubo_url, service, name, cid).await?
-    };
-    if !overwrite {
-        return Ok(0);
-    }
-
-    let in_flight = ma_core::in_flight_pin_name(name);
-    let undated = dated_base(name);
-    let keep = pins
-        .iter()
-        .find(|pin| pin.name == name && pin.cid == cid)
-        // The service may not have surfaced the fresh record yet; an existing
-        // record that already holds this CID is still safe to keep.
-        .or_else(|| {
-            pins.iter().find(|pin| {
-                pin.cid == cid && belongs_to_managed_pin(name, &in_flight, undated, pin)
-            })
-        });
-    let Some(keep) = keep else {
-        tracing::warn!(
-            name = %name,
-            service,
-            cid = %cid,
-            "fresh remote pin is not visible yet; keeping existing pins"
-        );
-        return Ok(0);
-    };
-
-    let mut removed = 0;
-    for pin in &pins {
-        if !belongs_to_managed_pin(name, &in_flight, undated, pin) {
-            continue;
-        }
-        if pin.name == keep.name && pin.cid == keep.cid {
-            continue;
-        }
-        remove_remote_pin(kubo_url, service, pin).await?;
-        removed += 1;
-    }
-    Ok(removed)
 }
 
 /// Atomically move the recursive pin from `old_cid` to `new_cid` via Kubo's
@@ -653,170 +526,5 @@ mod tests {
 
         assert_eq!(cid, "bafyreibkhaddtestcid");
         assert_eq!(state.0.lock().await.as_slice(), &["false"]);
-    }
-
-    #[tokio::test]
-    async fn replace_named_remote_pin_removes_stale_and_in_flight_pins() {
-        let kubo = crate::testkubo::MockKubo::start().await;
-        let name = "ma-runtime-sky-root-2026-11-03";
-        let in_flight = ma_core::in_flight_pin_name(name);
-        kubo.add_remote_pin("pinata", name, "bafyold").await;
-        kubo.add_remote_pin("pinata", &in_flight, "bafyinflight")
-            .await;
-
-        let removed = replace_named_remote_pin(kubo.url(), "pinata", name, "bafynew", true)
-            .await
-            .unwrap();
-
-        assert_eq!(removed, 2);
-        assert_eq!(kubo.remote_pins_named("pinata", name).await, ["bafynew"]);
-        assert_eq!(
-            kubo.remote_pins_named("pinata", &in_flight).await,
-            Vec::<String>::new()
-        );
-    }
-
-    #[tokio::test]
-    async fn replace_named_remote_pin_without_overwrite_keeps_stale_pins() {
-        let kubo = crate::testkubo::MockKubo::start().await;
-        let name = "ma-runtime-sky-root-2026-11-03";
-        kubo.add_remote_pin("pinata", name, "bafyold").await;
-
-        let removed = replace_named_remote_pin(kubo.url(), "pinata", name, "bafynew", false)
-            .await
-            .unwrap();
-
-        assert_eq!(removed, 0);
-        let mut pins = kubo.remote_pins_named("pinata", name).await;
-        pins.sort();
-        assert_eq!(pins, ["bafynew", "bafyold"]);
-    }
-
-    #[tokio::test]
-    async fn replace_named_remote_pin_keeps_sibling_names() {
-        let kubo = crate::testkubo::MockKubo::start().await;
-        let service = "pinata-sibling";
-        let root = "ma-runtime-sky-root-2026-11-03";
-        let did = "ma-runtime-sky-did-2026-11-03";
-        // Both managed names legitimately hold the same document-ish CID. A
-        // CID-only removal would delete the DID pin along with the root pin.
-        kubo.add_remote_pin(service, root, "bafyshared").await;
-        kubo.add_remote_pin(service, did, "bafyshared").await;
-
-        let removed = replace_named_remote_pin(kubo.url(), service, root, "bafynew", true)
-            .await
-            .unwrap();
-
-        assert_eq!(removed, 1);
-        assert_eq!(kubo.remote_pins_named(service, root).await, ["bafynew"]);
-        assert_eq!(kubo.remote_pins_named(service, did).await, ["bafyshared"]);
-    }
-
-    #[tokio::test]
-    async fn replace_named_remote_pin_keeps_previous_days() {
-        let kubo = crate::testkubo::MockKubo::start().await;
-        let service = "pinata-days";
-        let current = "ma-runtime-sky-root-2026-11-03";
-        let previous = "ma-runtime-sky-root-2026-11-02";
-        kubo.add_remote_pin(service, previous, "bafyday1").await;
-        kubo.add_remote_pin(service, current, "bafyold").await;
-
-        let removed = replace_named_remote_pin(kubo.url(), service, current, "bafynew", true)
-            .await
-            .unwrap();
-
-        assert_eq!(removed, 1);
-        assert_eq!(kubo.remote_pins_named(service, current).await, ["bafynew"]);
-        assert_eq!(
-            kubo.remote_pins_named(service, previous).await,
-            ["bafyday1"],
-            "earlier days are backups and must survive"
-        );
-    }
-
-    #[tokio::test]
-    async fn replace_named_remote_pin_removes_undated_artifacts() {
-        let kubo = crate::testkubo::MockKubo::start().await;
-        let service = "pinata-undated";
-        let undated = "ma-runtime-joanna-root";
-        let undated_in_flight = ma_core::in_flight_pin_name(undated);
-        let current = "ma-runtime-joanna-root-2026-11-03";
-        kubo.add_remote_pin(service, undated, "bafyundated").await;
-        kubo.add_remote_pin(service, &undated_in_flight, "bafyundated2")
-            .await;
-
-        let removed = replace_named_remote_pin(kubo.url(), service, current, "bafynew", true)
-            .await
-            .unwrap();
-
-        assert_eq!(removed, 2);
-        assert_eq!(
-            kubo.remote_pins_named(service, undated).await,
-            Vec::<String>::new()
-        );
-        assert_eq!(
-            kubo.remote_pins_named(service, &undated_in_flight).await,
-            Vec::<String>::new()
-        );
-        assert_eq!(kubo.remote_pins_named(service, current).await, ["bafynew"]);
-    }
-
-    #[tokio::test]
-    async fn replace_named_remote_pin_keeps_existing_pin_when_fresh_is_not_visible() {
-        let kubo = crate::testkubo::MockKubo::start().await;
-        let service = "pinata-lag";
-        let name = "ma-runtime-joanna-root-2026-11-03";
-        kubo.add_remote_pin(service, name, "bafyold").await;
-        kubo.lag_remote_adds();
-
-        let removed = replace_named_remote_pin(kubo.url(), service, name, "bafynew", true)
-            .await
-            .unwrap();
-
-        // The fresh pin never surfaced, so the previous managed pin must stay.
-        assert_eq!(removed, 0);
-        assert_eq!(kubo.remote_pins_named(service, name).await, ["bafyold"]);
-    }
-
-    #[tokio::test]
-    async fn replace_named_remote_pin_keeps_undated_record_holding_the_fresh_cid() {
-        let kubo = crate::testkubo::MockKubo::start().await;
-        let service = "pinata-lag-undated";
-        let undated = "ma-runtime-joanna-root";
-        let undated_in_flight = ma_core::in_flight_pin_name(undated);
-        let name = "ma-runtime-joanna-root-2026-11-03";
-        kubo.add_remote_pin(service, undated, "bafynew").await;
-        kubo.add_remote_pin(service, &undated_in_flight, "bafyold")
-            .await;
-        kubo.lag_remote_adds();
-
-        let removed = replace_named_remote_pin(kubo.url(), service, name, "bafynew", true)
-            .await
-            .unwrap();
-
-        // The undated record holding the fresh CID is the fallback; the stale
-        // in-flight record goes.
-        assert_eq!(removed, 1);
-        assert_eq!(kubo.remote_pins_named(service, undated).await, ["bafynew"]);
-        assert_eq!(
-            kubo.remote_pins_named(service, &undated_in_flight).await,
-            Vec::<String>::new()
-        );
-    }
-
-    #[tokio::test]
-    async fn replace_named_remote_pin_does_not_readd_live_cid() {
-        let kubo = crate::testkubo::MockKubo::start().await;
-        let service = "pinata-count";
-        let name = "ma-runtime-sky-did-2026-11-03";
-        kubo.add_remote_pin(service, name, "bafylive").await;
-
-        let removed = replace_named_remote_pin(kubo.url(), service, name, "bafylive", true)
-            .await
-            .unwrap();
-
-        assert_eq!(removed, 0);
-        assert_eq!(kubo.remote_add_count(), 0);
-        assert_eq!(kubo.remote_pins_named(service, name).await, ["bafylive"]);
     }
 }

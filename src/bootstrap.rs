@@ -13,7 +13,6 @@ use std::{
 };
 
 use anyhow::{anyhow, Context, Result};
-use ma_core::config::RemotePinConfig;
 use ma_core::ipfs::ipns_key_name_for_parts;
 use noyalib::compat::serde_yaml;
 use serde::{Deserialize, Serialize};
@@ -71,18 +70,99 @@ pub fn owner_did_remote_pin_name(did: &str) -> String {
     daily_pin_name(ipns_key_name_for_parts(&["agent"], &ipns_id))
 }
 
-fn remote_pin_config_with_name(config: &ma_core::Config, name: String) -> Option<RemotePinConfig> {
-    match config.remote_pin_config_with_default_name(name.clone()) {
-        Ok(Some(mut remote)) => {
-            remote.name = name;
-            Some(remote)
-        }
-        Ok(None) => None,
-        Err(err) => {
-            tracing::warn!(error = %err, "{}", crate::i18n::t("bootstrap-remote-root-pin-misconfigured"));
+/// A configured remote pin target: the managed pin name and overwrite policy
+/// plus the service that holds the pin.
+pub struct RemotePinTarget {
+    pub name: String,
+    pub overwrite: bool,
+    pub service: crate::pinning::RemotePinService,
+}
+
+impl RemotePinTarget {
+    /// Reconcile the managed pin under `self.name`.
+    pub async fn replace(&self, cid: &str) -> Result<usize> {
+        crate::pinning::replace_named_remote_pin(&self.service, &self.name, cid, self.overwrite)
+            .await
+    }
+
+    /// Reconcile a managed pin under a caller-chosen name (owner DID documents
+    /// derive their pin name from the publishing DID).
+    pub async fn replace_named(&self, name: &str, cid: &str) -> Result<usize> {
+        crate::pinning::replace_named_remote_pin(&self.service, name, cid, self.overwrite).await
+    }
+}
+
+fn extra_string(config: &ma_core::Config, key: &str) -> Option<String> {
+    config
+        .extra
+        .get(key)
+        .and_then(serde_yaml::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToString::to_string)
+}
+
+/// The service remote pins are mirrored to, or `None` when remote pinning is
+/// disabled or misconfigured.
+///
+/// The `kubo` backend uses a service registered in Kubo and needs only
+/// `pin_remote_service`. The `embedded` backend talks to the Pinning Service
+/// API itself and needs `pin_remote_api_url` plus `pin_remote_api_secret` in
+/// config.yaml.
+fn remote_pin_service(
+    config: &ma_core::Config,
+    embedded: bool,
+) -> Option<crate::pinning::RemotePinService> {
+    if !config.pin_remote {
+        return None;
+    }
+    if embedded {
+        let api_url = extra_string(config, "pin_remote_api_url");
+        let token = extra_string(config, "pin_remote_api_secret");
+        return match (api_url, token) {
+            (Some(api_url), Some(token)) => {
+                Some(crate::pinning::RemotePinService::PinningApi { api_url, token })
+            }
+            _ => {
+                tracing::warn!(
+                    "{}",
+                    crate::i18n::t("bootstrap-remote-root-pin-misconfigured")
+                );
+                None
+            }
+        };
+    }
+    match config
+        .pin_remote_service
+        .as_deref()
+        .map(str::trim)
+        .filter(|service| !service.is_empty())
+    {
+        Some(service) => Some(crate::pinning::RemotePinService::Kubo {
+            kubo_url: config.kubo_rpc_url.clone(),
+            service: service.to_string(),
+        }),
+        None => {
+            tracing::warn!(
+                "{}",
+                crate::i18n::t("bootstrap-remote-root-pin-misconfigured")
+            );
             None
         }
     }
+}
+
+fn remote_pin_target_with_name(
+    config: &ma_core::Config,
+    name: String,
+    embedded: bool,
+) -> Option<RemotePinTarget> {
+    let service = remote_pin_service(config, embedded)?;
+    Some(RemotePinTarget {
+        name,
+        overwrite: config.pin_overwrite,
+        service,
+    })
 }
 
 fn configured_pin_name(config: &ma_core::Config) -> Option<String> {
@@ -94,42 +174,36 @@ fn configured_pin_name(config: &ma_core::Config) -> Option<String> {
         .map(ToString::to_string)
 }
 
-pub fn runtime_remote_pin_config(config: &ma_core::Config) -> Option<RemotePinConfig> {
+pub fn runtime_remote_pin_target(config: &ma_core::Config) -> Option<RemotePinTarget> {
     let name = configured_pin_name(config).map_or_else(
         || default_remote_root_pin_name(&config.slug),
         daily_pin_name,
     );
-    remote_pin_config_with_name(config, name)
+    remote_pin_target_with_name(config, name, crate::content::is_embedded())
 }
 
-pub fn runtime_did_remote_pin_config(config: &ma_core::Config) -> Option<RemotePinConfig> {
+pub fn runtime_did_remote_pin_target(config: &ma_core::Config) -> Option<RemotePinTarget> {
     let name = configured_pin_name(config).map_or_else(
         || runtime_did_remote_pin_name(&config.slug),
         |base| daily_pin_name(format!("{base}-did")),
     );
-    remote_pin_config_with_name(config, name)
+    remote_pin_target_with_name(config, name, crate::content::is_embedded())
 }
 
 pub async fn replace_remote_root_pin(
-    kubo_url: &str,
-    remote_pin: Option<&RemotePinConfig>,
+    remote_pin: Option<&RemotePinTarget>,
     new_cid: &str,
 ) -> Result<()> {
     let Some(remote) = remote_pin else {
         return Ok(());
     };
-    let removed = crate::content::replace_named_remote_pin(
-        kubo_url,
-        &remote.service,
-        &remote.name,
-        new_cid,
-        remote.overwrite,
-    )
-    .await
-    .context("creating remote root pin")?;
+    let removed = remote
+        .replace(new_cid)
+        .await
+        .context("creating remote root pin")?;
     tracing::info!(
         new = %new_cid,
-        service = %remote.service,
+        service = %remote.service.label(),
         name = %remote.name,
         removed,
         "{}",
@@ -265,7 +339,7 @@ pub async fn run_bootstrap(
     runtime_config: BTreeMap<String, serde_yaml::Value>,
     active_lang: &str,
     old_root_cid: Option<&str>,
-    remote_pin: Option<&RemotePinConfig>,
+    remote_pin: Option<&RemotePinTarget>,
 ) -> Result<BootstrapResult> {
     let raw = std::fs::read_to_string(yaml_path)
         .with_context(|| format!("reading bootstrap file: {}", yaml_path.display()))?;
@@ -409,7 +483,7 @@ pub async fn build_manifest(
     mut runtime_config: BTreeMap<String, serde_yaml::Value>,
     active_lang: &str,
     old_root_cid: Option<&str>,
-    remote_pin: Option<&RemotePinConfig>,
+    remote_pin: Option<&RemotePinTarget>,
 ) -> Result<BootstrapResult> {
     let kinds = publish_kinds(cfg, kubo_url).await?;
     let entities_map = publish_entities(cfg, kubo_url).await?;
@@ -439,14 +513,6 @@ pub async fn build_manifest(
         .context("dag_put root manifest")?;
     tracing::info!(root_cid = %root_cid, "{}", crate::i18n::t("bootstrap-runtime-manifest-published"));
 
-    if let Err(error) = replace_remote_root_pin(kubo_url, remote_pin, &root_cid).await {
-        tracing::warn!(
-            root_cid = %root_cid,
-            error = %error,
-            "{}",
-            crate::i18n::t("bootstrap-root-pin-replacement-failed")
-        );
-    }
     if let Some(old) = old_root_cid {
         if let Err(e) = content::pin_update(kubo_url, old, &root_cid).await {
             tracing::warn!(
@@ -461,6 +527,17 @@ pub async fn build_manifest(
         content::pin_add(kubo_url, &root_cid)
             .await
             .context("pinning new root manifest")?;
+    }
+    // Pin locally before mirroring: the embedded node only announces (and
+    // serves) pinned content, so a remote service cannot fetch the manifest
+    // until the local pin exists.
+    if let Err(error) = replace_remote_root_pin(remote_pin, &root_cid).await {
+        tracing::warn!(
+            root_cid = %root_cid,
+            error = %error,
+            "{}",
+            crate::i18n::t("bootstrap-root-pin-replacement-failed")
+        );
     }
 
     Ok(BootstrapResult { root_cid })
@@ -1372,8 +1449,8 @@ pub async fn save_all_entity_states(
 mod tests {
     use super::{
         apply_kinds_overlay, apply_kinds_tree_overlay, default_remote_root_pin_name,
-        owner_did_remote_pin_name, runtime_did_remote_pin_config, runtime_did_remote_pin_name,
-        runtime_remote_pin_config, BootstrapYaml,
+        owner_did_remote_pin_name, remote_pin_target_with_name, runtime_did_remote_pin_name,
+        runtime_did_remote_pin_target, runtime_remote_pin_target, BootstrapYaml,
     };
     use crate::entity::{EntityNode, Evaluator, IpldLink, KindNode, KindTree, RuntimeManifest};
     use ma_core::{check_cap, CAP_IDENTITY_PUBLISH, CAP_IPFS};
@@ -1426,11 +1503,35 @@ mod tests {
         )
         .expect("config");
 
-        let root = runtime_remote_pin_config(&config).expect("root pin config");
-        let did = runtime_did_remote_pin_config(&config).expect("DID pin config");
+        let root = runtime_remote_pin_target(&config).expect("root pin config");
+        let did = runtime_did_remote_pin_target(&config).expect("DID pin config");
 
         assert_daily_name(&root.name, "my-pins");
         assert_daily_name(&did.name, "my-pins-did");
+    }
+
+    #[test]
+    fn embedded_remote_pin_uses_pinning_service_api_credentials() {
+        let config = ma_core::Config::from_yaml_str(
+            "slug: sky\npin_remote: true\npin_remote_name: my-pins\npin_remote_api_url: https://pins.example/psa\npin_remote_api_secret: token\n",
+        )
+        .expect("config");
+
+        let target = remote_pin_target_with_name(&config, "my-pins".to_string(), true)
+            .expect("embedded pin target");
+
+        assert_eq!(target.service.label(), "https://pins.example/psa");
+        assert!(target.overwrite);
+    }
+
+    #[test]
+    fn embedded_remote_pin_requires_api_credentials() {
+        let config = ma_core::Config::from_yaml_str(
+            "slug: sky\npin_remote: true\npin_remote_api_url: https://pins.example/psa\n",
+        )
+        .expect("config");
+
+        assert!(remote_pin_target_with_name(&config, "my-pins".to_string(), true).is_none());
     }
 
     #[test]

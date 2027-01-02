@@ -72,7 +72,7 @@ async fn publish_bootstrap_manifest(
     )
     .await?;
     let runtime_config = runtime_manifest_config(config);
-    let remote_pin = bootstrap::runtime_remote_pin_config(config);
+    let remote_pin = bootstrap::runtime_remote_pin_target(config);
     bootstrap::run_bootstrap(
         yaml_path,
         &config.kubo_rpc_url,
@@ -289,7 +289,7 @@ fn build_and_publish_own_identity(
     let ipns_key = secrets.ipns_secret_key.to_vec();
     let kubo_url_clone = config.kubo_rpc_url.clone();
     let runtime_slug = config.slug.clone();
-    let did_remote_pin = bootstrap::runtime_did_remote_pin_config(config);
+    let did_remote_pin = bootstrap::runtime_did_remote_pin_target(config);
     let did_for_log = our_did.clone();
     tokio::spawn(async move {
         let result = tokio::time::timeout(
@@ -1355,7 +1355,7 @@ impl Boot {
             status_bind = %self.status_bind,
             "{}", i18n::t("started")
         );
-        let remote_pin = bootstrap::runtime_remote_pin_config(&self.config);
+        let remote_pin = bootstrap::runtime_remote_pin_target(&self.config);
 
         let run_args = eventloop::RunArgs {
             endpoint,

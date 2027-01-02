@@ -173,7 +173,7 @@ fn extract_multipart_file(body: &[u8]) -> Vec<u8> {
     content[..end].to_vec()
 }
 
-fn query_arg(raw: Option<&str>, key: &str) -> Option<String> {
+pub(crate) fn query_arg(raw: Option<&str>, key: &str) -> Option<String> {
     raw?.split('&').find_map(|kv| {
         let (k, v) = kv.split_once('=')?;
         (k == key).then(|| percent_decode(v))
@@ -184,7 +184,7 @@ fn query_arg(raw: Option<&str>, key: &str) -> Option<String> {
 /// clients (reqwest) percent-encode query arguments containing reserved
 /// characters like `/`; axum's `RawQuery` extractor hands back the raw,
 /// still-encoded string, so callers must decode it themselves.
-fn percent_decode(s: &str) -> String {
+pub(crate) fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

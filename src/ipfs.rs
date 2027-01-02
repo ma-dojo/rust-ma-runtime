@@ -1,5 +1,4 @@
 use anyhow::{anyhow, Context, Result};
-use ma_core::config::RemotePinConfig;
 use ma_core::ipfs::ipns_key_name_for_parts;
 use ma_core::ipfs::{DidDocumentPublishOptions, IpfsDidPublisher, IpnsPublishOptions};
 use ma_core::{
@@ -21,6 +20,7 @@ use zeroize::Zeroizing;
 use crate::acl::{
     check_full, normalise_caller, AclMap, GroupCache, CAP_IDENTITY_PUBLISH, CAP_IPFS,
 };
+use crate::bootstrap::RemotePinTarget;
 use crate::i18n;
 
 const OUTBOX_BACKOFF_INITIAL: Duration = Duration::from_secs(1);
@@ -153,7 +153,7 @@ pub struct IpfsHandlerCtx<'a> {
     /// Arc so reply-delivery tasks can be spawned without blocking the event loop.
     pub endpoint: Arc<dyn ma_core::MaEndpoint>,
     pub kubo_rpc_url: &'a str,
-    pub remote_pin: Option<&'a RemotePinConfig>,
+    pub remote_pin: Option<&'a RemotePinTarget>,
     pub ipns_publish: IpnsPublishSettings,
     pub did_resolve: DidResolveSettings,
     pub resolver: Arc<crate::doccache::RuntimeDidResolver>,
@@ -205,20 +205,55 @@ pub async fn do_publish_own_document(
     doc_cbor: Vec<u8>,
     ipns_secret_key: Vec<u8>,
     ipns_publish: IpnsPublishSettings,
-    remote_pin: Option<RemotePinConfig>,
+    remote_pin: Option<RemotePinTarget>,
 ) -> Result<()> {
     let ipns_secret_key = Zeroizing::new(ipns_secret_key);
     let document = Document::decode(&doc_cbor).context("decode own DID document")?;
     document.validate().context("validate own DID document")?;
     document.verify().context("verify own DID document proof")?;
-    if let Some(node) = crate::content::embedded() {
-        return publish_own_document_embedded(node, &doc_cbor, &ipns_secret_key, ipns_publish);
+    let cid = match crate::content::embedded() {
+        Some(node) => {
+            publish_own_document_embedded(node, &doc_cbor, &ipns_secret_key, ipns_publish)?
+        }
+        None => {
+            publish_own_document_kubo(
+                &kubo_url,
+                &runtime_slug,
+                &doc_cbor,
+                &ipns_secret_key,
+                ipns_publish,
+            )
+            .await?
+        }
+    };
+
+    if let Some(remote) = remote_pin {
+        if let Err(error) = remote.replace(&cid).await {
+            tracing::warn!(
+                service = %remote.service.label(),
+                name = %remote.name,
+                cid = %cid,
+                error = %error,
+                "own DID remote pin replacement failed"
+            );
+        }
     }
-    let publisher = IpfsDidPublisher::new(&kubo_url)?;
+    Ok(())
+}
+
+/// Kubo equivalent of the own-DID publish; returns the published document CID.
+async fn publish_own_document_kubo(
+    kubo_url: &str,
+    runtime_slug: &str,
+    doc_cbor: &[u8],
+    ipns_secret_key: &Zeroizing<Vec<u8>>,
+    ipns_publish: IpnsPublishSettings,
+) -> Result<String> {
+    let publisher = IpfsDidPublisher::new(kubo_url)?;
     publisher.wait_until_ready(10).await?;
 
     let options = DidDocumentPublishOptions {
-        key_parts: vec!["runtime".to_string(), runtime_slug],
+        key_parts: vec!["runtime".to_string(), runtime_slug.to_string()],
         // The configured IPFS timeout bounds every Kubo request this publish
         // makes, including the recursive pin.
         timeout: Duration::from_secs(ipns_publish.timeout_secs.max(1)),
@@ -241,7 +276,7 @@ pub async fn do_publish_own_document(
         OWN_PUBLISH_RETRY_INITIAL_BACKOFF,
         OWN_PUBLISH_RETRY_MAX_BACKOFF,
         || {
-            let doc_cbor = doc_cbor.clone();
+            let doc_cbor = doc_cbor.to_vec();
             let ipns_secret_key = Zeroizing::new(ipns_secret_key.to_vec());
             let options = options.clone();
             async move {
@@ -253,26 +288,7 @@ pub async fn do_publish_own_document(
     )
     .await?;
 
-    if let Some(remote) = remote_pin {
-        if let Err(error) = crate::content::replace_named_remote_pin(
-            &kubo_url,
-            &remote.service,
-            &remote.name,
-            &outcome.cid,
-            remote.overwrite,
-        )
-        .await
-        {
-            tracing::warn!(
-                service = %remote.service,
-                name = %remote.name,
-                cid = %outcome.cid,
-                error = %error,
-                "own DID remote pin replacement failed"
-            );
-        }
-    }
-    Ok(())
+    Ok(outcome.cid)
 }
 
 /// The 32-byte Ed25519 IPNS secret as a fixed array.
@@ -301,19 +317,20 @@ fn publish_did_embedded(
     Ok((cid, pin_result))
 }
 
-/// Embedded-node equivalent of the Kubo own-DID publish.
+/// Embedded-node equivalent of the Kubo own-DID publish; returns the
+/// published document CID.
 fn publish_own_document_embedded(
     node: &crate::embedded::EmbeddedNode,
     doc_cbor: &[u8],
     ipns_secret_key: &Zeroizing<Vec<u8>>,
     ipns_publish: IpnsPublishSettings,
-) -> Result<()> {
+) -> Result<String> {
     let key = ipns_key_array(ipns_secret_key.as_slice())?;
     let (cid, pin_result) = publish_did_embedded(node, doc_cbor, key, ipns_publish.lifetime_hours)?;
     if let Err(error) = pin_result {
         warn!(cid = %cid, error = %error, "embedded DID document pin failed");
     }
-    Ok(())
+    Ok(cid)
 }
 
 /// Retry a Kubo publication attempt while the failure looks transient.
@@ -1082,7 +1099,7 @@ async fn handle_did_document_publish(
         );
     }
     if let Some(configured_remote) = ctx.remote_pin {
-        replace_owner_remote_pin(ctx, configured_remote, &message.from, &document_did, &cid).await;
+        replace_owner_remote_pin(configured_remote, &message.from, &document_did, &cid).await;
     }
     info!(did = %document_did.id(), cid = %cid, "{}", i18n::t("document-published"));
 
@@ -1135,27 +1152,18 @@ async fn handle_did_document_publish(
 }
 
 async fn replace_owner_remote_pin(
-    ctx: &IpfsHandlerCtx<'_>,
-    configured_remote: &RemotePinConfig,
+    configured_remote: &RemotePinTarget,
     from: &str,
     document_did: &ma_core::Did,
     cid: &str,
 ) {
     let name = crate::bootstrap::owner_did_remote_pin_name(from);
-    match crate::content::replace_named_remote_pin(
-        ctx.kubo_rpc_url,
-        &configured_remote.service,
-        &name,
-        cid,
-        configured_remote.overwrite,
-    )
-    .await
-    {
+    match configured_remote.replace_named(&name, cid).await {
         Ok(removed) => {
             info!(
                 did = %document_did.id(),
                 cid = %cid,
-                service = %configured_remote.service,
+                service = %configured_remote.service.label(),
                 name = %name,
                 removed,
                 "DID remote pin confirmed"
@@ -1164,7 +1172,7 @@ async fn replace_owner_remote_pin(
         Err(error) => warn!(
             did = %document_did.id(),
             new = %cid,
-            service = %configured_remote.service,
+            service = %configured_remote.service.label(),
             name = %name,
             error = %error,
             "DID remote pin creation failed"

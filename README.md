@@ -281,6 +281,22 @@ runtime restart cannot strand one extra pin per start. The `ma` container
 registers the named service with Kubo if it is absent. Existing services are
 preserved.
 
+That flow targets the `kubo` content backend (the Compose default). With
+`ipfs_backend: embedded` there is no Kubo to hold the service registration, so
+the runtime talks to the IPFS Pinning Service API directly (`src/pinning.rs`).
+Put the endpoint and token in the runtime config instead of the environment:
+
+```yaml
+pin_remote: true
+pin_remote_api_url: https://api.pinata.cloud/psa
+pin_remote_api_secret: ...
+```
+
+`pin_remote_name` and `pin_overwrite` keep their meaning. The embedded node
+serves only locally pinned content over Bitswap, so the pinning service must
+be able to dial it: set `embedded_swarm_port` to a reachable port (not `0`),
+otherwise the service can accept the pin but never fetch the blocks.
+
 Every managed pin name carries today's UTC date, giving one backup per day.
 Within a day, republication overwrites that same name, so there is exactly one
 pin per managed name pointing at the newest CID. Previous days' names are left

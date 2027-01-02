@@ -285,32 +285,6 @@ pub async fn block_get_ipld_path(kubo_url: &str, ipfs_path: &str) -> Result<Opti
     crate::kubo::block_get(kubo_url, &cid).await
 }
 
-/// Remote pinning services are a Kubo feature; the embedded node pins locally
-/// and answers as if a running service already holds the CID.
-pub async fn replace_named_remote_pin(
-    kubo_url: &str,
-    service: &str,
-    name: &str,
-    cid: &str,
-    overwrite: bool,
-) -> Result<usize> {
-    match embedded() {
-        Some(_) => {
-            tracing::debug!(
-                service,
-                name,
-                cid,
-                overwrite,
-                "remote pinning skipped: embedded content node pins locally"
-            );
-            Ok(0)
-        }
-        None => {
-            crate::kubo::replace_named_remote_pin(kubo_url, service, name, cid, overwrite).await
-        }
-    }
-}
-
 /// DID document and IPNS path resolver for whichever content backend is active.
 pub struct DidResolver {
     inner: ResolverInner,
