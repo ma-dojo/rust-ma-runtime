@@ -1,7 +1,8 @@
 # 間 Runtime (`ma`)
 
-A lean Tokio daemon that bridges browser-based `did:ma:` identities to Kubo
-(IPFS) and manages a Wasm entity/plugin system over iroh QUIC transport.
+A lean Tokio daemon that hosts browser-based `did:ma:` identities on an
+embedded IPFS node (or a Kubo daemon) and manages a Wasm entity/plugin system
+over iroh QUIC transport.
 
 ---
 
@@ -1047,6 +1048,38 @@ Runtime-owned IPNS keys use deterministic Kubo aliases with the local runtime
 slug so multiple local runtimes can share one Kubo daemon. The runtime DID
 document uses `ma-runtime-<slug>-<hash>`; the internal `runtime_ipns` manifest
 root uses `ma-runtime-<slug>-runtime-<hash>`.
+
+---
+
+## IPFS content backend
+
+The runtime is an ordinary IPFS peer: its manifest, kinds, entity behaviours,
+DID documents and ACL/group documents live in a content-addressed block store
+and are served on the public IPFS network. Each subsystem implements a named
+upstream specification:
+
+| Subsystem | Upstream specification | Code |
+|-----------|------------------------|------|
+| Block store, CIDs, pins, GC | CID, multihash, multicodec | `src/embedded/store.rs` |
+| Documents (DAG-CBOR / DAG-JSON) | IPLD DAG-CBOR, DAG-JSON | `src/embedded/ipld.rs` |
+| Files (Kubo default `ipfs add` profile) | UnixFS (`dag-pb`) | `src/embedded/unixfs.rs` |
+| Names | IPNS Record and Protocol | `src/embedded/ipns.rs` |
+| Block exchange | Bitswap (`/ipfs/bitswap/1.2.0`) | `src/embedded/network.rs` |
+| Routing, mDNS, identify, relay | Kademlia DHT (`/ipfs/kad/1.0.0`), mDNS, identify, circuit relay v2 | `src/embedded/network.rs` |
+
+The normative conformance profile — every subsystem mapped to the upstream
+IPFS/IPLD/libp2p specification, the deliberate non-goals (no gateway, no
+UnixFS directories or HAMT shards, `sha2-256` only, DHT client mode by
+default, no relay reservation, no IPNS pubsub routing), and a verification
+checklist using ordinary `ipfs` commands — is
+[`ma-spec/runtime/ipfs-content-v1.md`](https://github.com/ma-dojo/ma-spec/blob/main/runtime/ipfs-content-v1.md).
+
+- `ipfs_backend: embedded` (default) implements all of it in-process and never
+  calls the Kubo RPC API, not even as a fallback. The byte limits it enforces
+  live in `src/embedded/limits.rs`.
+- `ipfs_backend: kubo` delegates every content operation to Kubo's JSON RPC
+  (`/api/v0/…`) and is deprecated.
+- Remote pinning is specified separately: [Remote pinning](#remote-pinning).
 
 ---
 
