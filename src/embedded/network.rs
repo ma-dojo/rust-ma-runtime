@@ -15,7 +15,9 @@
 //! publishes this node's own IPNS records and provider announcements, and asks
 //! other nodes for records and providers, but does not accept inbound DHT
 //! queries or store third-party records. `embedded_dht_mode: server` opts in
-//! to answering DHT queries.
+//! to answering DHT queries. Local peers on the same network are also found
+//! with mDNS and dialled directly; without that, peers behind NAT are only
+//! reachable when a circuit relay or a public address makes them dialable.
 
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
@@ -31,7 +33,9 @@ use libp2p::futures::StreamExt;
 use libp2p::identify;
 use libp2p::identity::Keypair;
 use libp2p::kad::{self, store::MemoryStore, Quorum, Record};
+use libp2p::mdns;
 use libp2p::multiaddr::Protocol;
+use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
 use libp2p::swarm::{NetworkBehaviour, SwarmEvent};
 use libp2p::{Multiaddr, PeerId, StreamProtocol, Swarm, SwarmBuilder};
 use libp2p_stream::{Control, IncomingStreams};
@@ -42,6 +46,7 @@ use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
 use super::store::{BlockStore, MULTIHASH_SHA2_256};
+use crate::i18n;
 
 const KAD_PROTOCOL: StreamProtocol = StreamProtocol::new("/ipfs/kad/1.0.0");
 const BITSWAP_PROTOCOL: StreamProtocol = StreamProtocol::new("/ipfs/bitswap/1.2.0");
@@ -58,6 +63,26 @@ const MAX_SERVED_BLOCK_BYTES: usize = 4 * 1024 * 1024;
 /// Inbound Bitswap streams served concurrently, across all peers.
 const MAX_INBOUND_SERVES: usize = 64;
 
+/// Connected peers asked for a missing block. Bootstrap peers and peers that
+/// recently delivered blocks come first; the DHT providers are asked in
+/// addition. This keeps a block miss from fanning out to every peer we know.
+const MAX_WANTED_PEERS: usize = 8;
+
+/// Hard cap on established libp2p connections. Every connection is a file
+/// descriptor; DHT lookups and provider announcements dial many peers, so
+/// without a cap a busy node exhausts its fd limit (breaking iroh, logging
+/// and Wasm plugin creation).
+const MAX_ESTABLISHED_CONNECTIONS: u32 = 128;
+
+/// Cap on simultaneous connections to one peer.
+const MAX_CONNECTIONS_PER_PEER: u32 = 4;
+
+/// Cap on in-flight dials in each direction.
+const MAX_PENDING_CONNECTIONS: u32 = 32;
+
+/// Peers that recently delivered a block, remembered to ask them first.
+const GOOD_PEERS: usize = 8;
+
 /// How long a single peer gets to answer a Bitswap wantlist.
 const BITSWAP_PEER_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -67,11 +92,17 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(45);
 /// How long a block fetch waits for a first peer connection at startup.
 const CONNECT_WAIT: Duration = Duration::from_secs(5);
 
-/// How long an IPNS record lookup may take.
-const RECORD_TIMEOUT: Duration = Duration::from_secs(30);
-
 /// Replicate an IPNS record to at least three of the closest DHT peers.
 const DHT_PUT_QUORUM: Quorum = Quorum::N(NonZeroUsize::new(3).expect("3 is non-zero"));
+
+/// How many times a failed DHT record publication is retried.
+const DHT_PUT_RETRY_ATTEMPTS: u32 = 4;
+
+/// First retry delay for DHT record publication; doubles after each attempt.
+const DHT_PUT_RETRY_BASE: Duration = Duration::from_secs(5);
+
+/// Wait at most this long for the first DHT bootstrap before publishing anyway.
+const DHT_READY_WAIT: Duration = Duration::from_secs(15);
 
 /// Configuration for the embedded libp2p peer.
 #[derive(Clone, Debug)]
@@ -94,14 +125,19 @@ pub struct Network {
     commands: mpsc::UnboundedSender<Command>,
     control: Control,
     wants: Arc<Wants>,
+    bootstrap_peers: Vec<PeerId>,
+    local_peers: Arc<Mutex<Vec<PeerId>>>,
+    good_peers: Arc<Mutex<Vec<PeerId>>>,
 }
 
 impl Network {
     /// Start the libp2p swarm on the current Tokio runtime.
     pub fn spawn(config: &NetworkConfig, store: Arc<BlockStore>) -> Result<Self> {
-        let (swarm, control, incoming) = build_swarm(config)?;
+        let (swarm, control, incoming, bootstrap_peers) = build_swarm(config)?;
         let local_peer_id = *swarm.local_peer_id();
         let wants = Arc::new(Wants::default());
+        let local_peers = Arc::new(Mutex::new(Vec::new()));
+        let good_peers = Arc::new(Mutex::new(Vec::new()));
         let (commands, command_rx) = mpsc::unbounded_channel();
         tokio::spawn(run_swarm(
             swarm,
@@ -110,6 +146,7 @@ impl Network {
             control.clone(),
             store,
             Arc::clone(&wants),
+            Arc::clone(&local_peers),
         ));
 
         info!(
@@ -117,7 +154,8 @@ impl Network {
             dht = if config.dht_server { "server" } else { "client" },
             bootstrap = config.bootstrap.len(),
             listen_port = config.listen_port,
-            "embedded IPFS network started"
+            "{}",
+            i18n::t("embedded-network-started")
         );
 
         Ok(Self {
@@ -125,6 +163,9 @@ impl Network {
             commands,
             control,
             wants,
+            bootstrap_peers,
+            local_peers,
+            good_peers,
         })
     }
 
@@ -134,10 +175,14 @@ impl Network {
         self.block_on(self.fetch_block(cid))?
     }
 
-    /// Look up every IPNS record for `name_bytes` in the DHT. The caller
-    /// verifies the returned records.
-    pub fn ipns_records_blocking(&self, name_bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
-        self.block_on(self.ipns_records(name_bytes))?
+    /// Look up every IPNS record for `name_bytes` in the DHT, up to `timeout`.
+    /// The caller verifies the returned records.
+    pub fn ipns_records_blocking(
+        &self,
+        name_bytes: &[u8],
+        timeout: Duration,
+    ) -> Result<Vec<Vec<u8>>> {
+        self.block_on(self.ipns_records(name_bytes, timeout))?
     }
 
     /// Replicate an IPNS record to the DHT. Best effort: failures are logged
@@ -148,7 +193,12 @@ impl Network {
             value: record.to_vec(),
         };
         if let Err(error) = self.send(command) {
-            warn!(error = %error, "could not replicate the IPNS record to the DHT");
+            warn!(
+                kind = "ipns",
+                error = %error,
+                "{}",
+                i18n::t("embedded-dht-publish-failed")
+            );
         }
     }
 
@@ -158,7 +208,13 @@ impl Network {
             key: cid.hash().to_bytes(),
         };
         if let Err(error) = self.send(command) {
-            warn!(%cid, error = %error, "could not announce the block provider record");
+            warn!(
+                %cid,
+                kind = "provider",
+                error = %error,
+                "{}",
+                i18n::t("embedded-dht-publish-failed")
+            );
         }
     }
 
@@ -170,10 +226,11 @@ impl Network {
             );
         }
         let mut tried: HashSet<PeerId> = HashSet::new();
+        let mut retried: HashSet<PeerId> = HashSet::new();
+        let mut retry: Vec<PeerId> = Vec::new();
         let mut set = JoinSet::new();
         let connected = self.connected_peers().await;
-        let connected_count = connected.len();
-        for peer in connected {
+        for peer in self.want_peers(connected) {
             tried.insert(peer);
             self.spawn_fetch(&mut set, peer, *cid);
         }
@@ -191,13 +248,32 @@ impl Network {
 
         loop {
             if providers_done && set.is_empty() {
-                break;
+                if retry.is_empty() {
+                    break;
+                }
+                for peer in std::mem::take(&mut retry) {
+                    debug!(
+                        %cid,
+                        %peer,
+                        retry = true,
+                        "{}",
+                        i18n::t("embedded-block-requesting")
+                    );
+                    self.spawn_fetch(&mut set, peer, *cid);
+                }
+                continue;
             }
             tokio::select! {
                 () = &mut deadline => break,
                 provider = providers.recv(), if !providers_done => match provider {
                     Some(peer) if tried.insert(peer) => {
                         provider_count += 1;
+                        debug!(
+                            %cid,
+                            %peer,
+                            "{}",
+                            i18n::t("embedded-dht-provider-discovered")
+                        );
                         self.spawn_fetch(&mut set, peer, *cid);
                     }
                     Some(_) => {}
@@ -209,10 +285,15 @@ impl Network {
                         return Ok(bytes);
                     }
                     Some(Ok(Err(error))) => {
-                        debug!(%cid, error = %format!("{error:#}"), "IPFS peer did not deliver block");
+                        record_peer_failure(cid, error, &mut retried, &mut retry);
                     }
                     Some(Err(error)) => {
-                        debug!(%cid, error = %error, "bitswap fetch task failed");
+                        debug!(
+                            %cid,
+                            error = %error,
+                            "{}",
+                            i18n::t("embedded-block-peer-failed")
+                        );
                     }
                     None => {}
                 },
@@ -220,20 +301,75 @@ impl Network {
         }
         bail!(
             "block {cid} is not in the local block store and no IPFS peer could provide it \
-             (asked {connected_count} connected peer(s) and {provider_count} DHT provider(s))"
+             (asked {} peer(s), including {provider_count} DHT provider(s))",
+            tried.len()
         )
     }
 
-    fn spawn_fetch(&self, set: &mut JoinSet<Result<Vec<u8>>>, peer: PeerId, cid: Cid) {
+    /// The connected peers to ask for a missing block: bootstrap and local
+    /// mDNS peers first, then peers that recently delivered blocks, then a few
+    /// others.
+    fn want_peers(&self, connected: Vec<PeerId>) -> Vec<PeerId> {
+        let connected: HashSet<PeerId> = connected.into_iter().collect();
+        let mut chosen: Vec<PeerId> = Vec::new();
+        let local = self
+            .local_peers
+            .lock()
+            .expect("local-peers lock poisoned")
+            .clone();
+        let good = self
+            .good_peers
+            .lock()
+            .expect("good-peers lock poisoned")
+            .clone();
+        let preferred = local
+            .into_iter()
+            .chain(good)
+            .chain(self.bootstrap_peers.iter().copied());
+        for peer in preferred {
+            if chosen.len() >= MAX_WANTED_PEERS {
+                break;
+            }
+            if connected.contains(&peer) && !chosen.contains(&peer) {
+                chosen.push(peer);
+            }
+        }
+        for peer in &connected {
+            if chosen.len() >= MAX_WANTED_PEERS {
+                break;
+            }
+            if !chosen.contains(peer) {
+                chosen.push(*peer);
+            }
+        }
+        chosen
+    }
+
+    fn spawn_fetch(
+        &self,
+        set: &mut JoinSet<Result<Vec<u8>, PeerFetchError>>,
+        peer: PeerId,
+        cid: Cid,
+    ) {
         let mut control = self.control.clone();
         let wants = Arc::clone(&self.wants);
+        let good_peers = Arc::clone(&self.good_peers);
         set.spawn(async move {
-            debug!(%peer, %cid, "requesting block from IPFS peer");
-            fetch_block_from_peer(&mut control, &wants, peer, cid).await
+            debug!(
+                %peer,
+                %cid,
+                "{}",
+                i18n::t("embedded-block-requesting")
+            );
+            let result = fetch_block_from_peer(&mut control, &wants, peer, cid).await;
+            if result.is_ok() {
+                remember_peer(&good_peers, peer);
+            }
+            result
         });
     }
 
-    async fn ipns_records(&self, name_bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
+    async fn ipns_records(&self, name_bytes: &[u8], timeout: Duration) -> Result<Vec<Vec<u8>>> {
         let (sink, mut records) = mpsc::unbounded_channel();
         self.send(Command::GetRecord {
             key: ipns_key(name_bytes),
@@ -245,14 +381,12 @@ impl Network {
                 found.push(record);
             }
         };
-        tokio::time::timeout(RECORD_TIMEOUT, collect)
-            .await
-            .map_err(|_| {
-                anyhow!(
-                    "timed out after {}s looking up the IPNS record",
-                    RECORD_TIMEOUT.as_secs()
-                )
-            })?;
+        tokio::time::timeout(timeout, collect).await.map_err(|_| {
+            anyhow!(
+                "timed out after {}s looking up the IPNS record",
+                timeout.as_secs()
+            )
+        })?;
         Ok(found)
     }
 
@@ -298,8 +432,19 @@ impl Network {
     }
 }
 
+fn remember_peer(good_peers: &Mutex<Vec<PeerId>>, peer: PeerId) {
+    let mut peers = good_peers.lock().expect("good-peers lock poisoned");
+    peers.retain(|known| *known != peer);
+    peers.insert(0, peer);
+    peers.truncate(GOOD_PEERS);
+}
+
 /// Build the swarm, register Bitswap, and connect to the bootstrap peers.
-fn build_swarm(config: &NetworkConfig) -> Result<(Swarm<Behaviour>, Control, IncomingStreams)> {
+/// Returns the swarm, its stream control, incoming Bitswap streams and the
+/// bootstrap peer IDs.
+fn build_swarm(
+    config: &NetworkConfig,
+) -> Result<(Swarm<Behaviour>, Control, IncomingStreams, Vec<PeerId>)> {
     let keypair = Keypair::ed25519_from_bytes(config.secret)
         .map_err(|_| anyhow!("invalid Ed25519 IPNS secret for the IPFS peer identity"))?;
     let bootstrap = config
@@ -322,7 +467,9 @@ fn build_swarm(config: &NetworkConfig) -> Result<(Swarm<Behaviour>, Control, Inc
         .context("building the IPFS TCP transport")?
         .with_dns()
         .context("initialising the DNS resolver for IPFS peers")?
-        .with_behaviour(|key| {
+        .with_relay_client(libp2p::noise::Config::new, libp2p::yamux::Config::default)
+        .context("setting up the circuit relay client transport")?
+        .with_behaviour(|key, relay| {
             let peer_id = key.public().to_peer_id();
             let mut kad_config = kad::Config::new(KAD_PROTOCOL);
             kad_config.set_query_timeout(Duration::from_secs(20));
@@ -334,14 +481,23 @@ fn build_swarm(config: &NetworkConfig) -> Result<(Swarm<Behaviour>, Control, Inc
                 kad::Mode::Client
             };
             kad.set_mode(Some(mode));
-            Behaviour {
+            let mdns = mdns::tokio::Behaviour::new(mdns::Config::default(), peer_id)?;
+            let limits = libp2p::connection_limits::ConnectionLimits::default()
+                .with_max_established(Some(MAX_ESTABLISHED_CONNECTIONS))
+                .with_max_established_per_peer(Some(MAX_CONNECTIONS_PER_PEER))
+                .with_max_pending_incoming(Some(MAX_PENDING_CONNECTIONS))
+                .with_max_pending_outgoing(Some(MAX_PENDING_CONNECTIONS));
+            Ok::<Behaviour, Box<dyn std::error::Error + Send + Sync>>(Behaviour {
                 identify: identify::Behaviour::new(
                     identify::Config::new(IDENTIFY_PROTOCOL.to_string(), key.public())
                         .with_agent_version(format!("ma/{}", env!("CARGO_PKG_VERSION"))),
                 ),
                 kad,
+                mdns,
+                relay,
                 streams: libp2p_stream::Behaviour::new(),
-            }
+                limits: libp2p::connection_limits::Behaviour::new(limits),
+            })
         })
         .context("initialising the IPFS swarm behaviour")?
         .with_swarm_config(|config| {
@@ -356,6 +512,7 @@ fn build_swarm(config: &NetworkConfig) -> Result<(Swarm<Behaviour>, Control, Inc
         .accept(BITSWAP_PROTOCOL)
         .map_err(|_| anyhow!("the bitswap protocol is already registered"))?;
 
+    let mut bootstrap_peers = Vec::new();
     for address in &bootstrap {
         let peer = address.iter().find_map(|protocol| match protocol {
             Protocol::P2p(peer) => Some(peer),
@@ -366,13 +523,16 @@ fn build_swarm(config: &NetworkConfig) -> Result<(Swarm<Behaviour>, Control, Inc
                 .behaviour_mut()
                 .kad
                 .add_address(&peer, dialable_address(address));
+            bootstrap_peers.push(peer);
         }
-        if let Err(error) = swarm.dial(address.clone()) {
-            debug!(%address, %error, "could not dial bootstrap peer");
-        }
+        let _ = swarm.dial(address.clone());
     }
     if let Err(error) = swarm.behaviour_mut().kad.bootstrap() {
-        debug!(%error, "DHT bootstrap has no known peers yet");
+        debug!(
+            %error,
+            "{}",
+            i18n::t("embedded-dht-bootstrap-incomplete")
+        );
     }
 
     if config.listen_port != 0 {
@@ -387,7 +547,7 @@ fn build_swarm(config: &NetworkConfig) -> Result<(Swarm<Behaviour>, Control, Inc
         })?;
     }
 
-    Ok((swarm, control, incoming))
+    Ok((swarm, control, incoming, bootstrap_peers))
 }
 
 /// The DHT key for an IPNS name: `/ipns/` + the binary peer ID.
@@ -404,19 +564,32 @@ fn dialable_address(address: &Multiaddr) -> Multiaddr {
         .collect()
 }
 
+/// A loopback IP address, which is never preferred when another local
+/// address is available.
+fn is_loopback(address: &Multiaddr) -> bool {
+    address.iter().any(|protocol| match protocol {
+        Protocol::Ip4(ip) => ip.is_loopback(),
+        Protocol::Ip6(ip) => ip.is_loopback(),
+        _ => false,
+    })
+}
+
 mod behaviour {
     // The derive expands `libp2p_stream`'s eventless handler call into
     // unreachable code; the generated `on_connection_handler_event` is never
     // reached for that behaviour, so silence the lint for this module.
     #![allow(unreachable_code)]
 
-    use super::{identify, kad, MemoryStore, NetworkBehaviour};
+    use super::{identify, kad, mdns, MemoryStore, NetworkBehaviour};
 
     #[derive(NetworkBehaviour)]
     pub struct Behaviour {
         pub identify: identify::Behaviour,
         pub kad: kad::Behaviour<MemoryStore>,
+        pub mdns: mdns::tokio::Behaviour,
+        pub relay: libp2p::relay::client::Behaviour,
         pub streams: libp2p_stream::Behaviour,
+        pub limits: libp2p::connection_limits::Behaviour,
     }
 }
 
@@ -441,6 +614,437 @@ enum Command {
     },
 }
 
+/// A DHT record publication waiting to be replicated (or retried).
+struct PendingPut {
+    value: Vec<u8>,
+    attempts: u32,
+    /// When the next retry is due; `None` while a query is in flight.
+    due: Option<tokio::time::Instant>,
+}
+
+/// A provider announcement waiting to be (re-)published.
+struct PendingProvide {
+    attempts: u32,
+    /// When the next retry is due; `None` while a query is in flight.
+    due: Option<tokio::time::Instant>,
+}
+
+/// Exponential backoff between DHT record replication attempts: 5s, 10s, 20s…
+fn put_retry_delay(attempts: u32) -> Duration {
+    DHT_PUT_RETRY_BASE * 2u32.saturating_pow(attempts.saturating_sub(1).min(4))
+}
+
+/// Mutable state of the swarm task: outstanding DHT queries and publications.
+#[derive(Default)]
+struct SwarmState {
+    record_queries: HashMap<kad::QueryId, mpsc::UnboundedSender<Vec<u8>>>,
+    provider_queries: HashMap<kad::QueryId, mpsc::UnboundedSender<PeerId>>,
+    pending_puts: HashMap<Vec<u8>, PendingPut>,
+    pending_provides: HashMap<Vec<u8>, PendingProvide>,
+    deferred: Vec<Command>,
+    local_peers: Arc<Mutex<Vec<PeerId>>>,
+    dht_ready: bool,
+}
+
+impl SwarmState {
+    /// Start publishing once the routing table is populated. Until then
+    /// publications wait in `deferred`, because a record put sent while the
+    /// bootstrap query is still running cannot reach a quorum.
+    fn mark_dht_ready(&mut self, swarm: &mut Swarm<Behaviour>) {
+        if self.dht_ready {
+            return;
+        }
+        self.dht_ready = true;
+        for command in std::mem::take(&mut self.deferred) {
+            self.on_command(command, swarm);
+        }
+    }
+
+    fn on_command(&mut self, command: Command, swarm: &mut Swarm<Behaviour>) {
+        match command {
+            Command::ConnectedPeers(reply) => {
+                let _ = reply.send(swarm.connected_peers().copied().collect());
+            }
+            Command::GetProviders { key, sink } => {
+                let query = swarm
+                    .behaviour_mut()
+                    .kad
+                    .get_providers(kad::RecordKey::from(key));
+                self.provider_queries.insert(query, sink);
+            }
+            Command::GetRecord { key, sink } => {
+                let query = swarm
+                    .behaviour_mut()
+                    .kad
+                    .get_record(kad::RecordKey::from(key));
+                self.record_queries.insert(query, sink);
+            }
+            Command::PutRecord { key, value } => {
+                if !self.dht_ready {
+                    debug!(
+                        kind = "record",
+                        "{}",
+                        i18n::t("embedded-dht-publish-deferred")
+                    );
+                    self.deferred.push(Command::PutRecord { key, value });
+                    return;
+                }
+                self.pending_puts.insert(
+                    key.clone(),
+                    PendingPut {
+                        value: value.clone(),
+                        attempts: 1,
+                        due: None,
+                    },
+                );
+                if !Self::issue_put(swarm, &key, value) {
+                    self.pending_puts.remove(&key);
+                }
+            }
+            Command::Provide { key } => {
+                if !self.dht_ready {
+                    debug!(
+                        kind = "provider",
+                        "{}",
+                        i18n::t("embedded-dht-publish-deferred")
+                    );
+                    self.deferred.push(Command::Provide { key });
+                    return;
+                }
+                self.pending_provides.insert(
+                    key.clone(),
+                    PendingProvide {
+                        attempts: 1,
+                        due: None,
+                    },
+                );
+                if !Self::issue_provide(swarm, &key) {
+                    self.pending_provides.remove(&key);
+                }
+            }
+        }
+    }
+
+    fn issue_put(swarm: &mut Swarm<Behaviour>, key: &[u8], value: Vec<u8>) -> bool {
+        let record = Record::new(kad::RecordKey::from(key.to_vec()), value);
+        if let Err(error) = swarm.behaviour_mut().kad.put_record(record, DHT_PUT_QUORUM) {
+            warn!(
+                kind = "record",
+                %error,
+                "{}",
+                i18n::t("embedded-dht-publish-failed")
+            );
+            return false;
+        }
+        true
+    }
+
+    fn issue_provide(swarm: &mut Swarm<Behaviour>, key: &[u8]) -> bool {
+        debug!(
+            key = %hex::encode(key),
+            "{}",
+            i18n::t("embedded-dht-provider-announcing")
+        );
+        if let Err(error) = swarm
+            .behaviour_mut()
+            .kad
+            .start_providing(kad::RecordKey::from(key.to_vec()))
+        {
+            warn!(
+                kind = "provider",
+                %error,
+                "{}",
+                i18n::t("embedded-dht-publish-failed")
+            );
+            return false;
+        }
+        true
+    }
+
+    /// Re-issue the record puts and provider announcements whose retry
+    /// backoff has elapsed. Entries with an in-flight query are skipped:
+    /// only a completed failure schedules a retry.
+    fn retry_due(&mut self, swarm: &mut Swarm<Behaviour>) {
+        let now = tokio::time::Instant::now();
+        let due_puts: Vec<(Vec<u8>, Vec<u8>)> = self
+            .pending_puts
+            .iter()
+            .filter(|(_, pending)| pending.due.is_some_and(|due| due <= now))
+            .map(|(key, pending)| (key.clone(), pending.value.clone()))
+            .collect();
+        for (key, value) in due_puts {
+            if let Some(pending) = self.pending_puts.get_mut(&key) {
+                pending.attempts += 1;
+                pending.due = None;
+            }
+            debug!(kind = "record", "{}", i18n::t("embedded-dht-retrying"));
+            if !Self::issue_put(swarm, &key, value) {
+                self.pending_puts.remove(&key);
+            }
+        }
+        let due_provides: Vec<Vec<u8>> = self
+            .pending_provides
+            .iter()
+            .filter(|(_, pending)| pending.due.is_some_and(|due| due <= now))
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in due_provides {
+            if let Some(pending) = self.pending_provides.get_mut(&key) {
+                pending.attempts += 1;
+                pending.due = None;
+            }
+            debug!(kind = "provider", "{}", i18n::t("embedded-dht-retrying"));
+            if !Self::issue_provide(swarm, &key) {
+                self.pending_provides.remove(&key);
+            }
+        }
+    }
+
+    fn on_event(&mut self, event: SwarmEvent<BehaviourEvent>, swarm: &mut Swarm<Behaviour>) {
+        match event {
+            SwarmEvent::NewListenAddr { address, .. } => {
+                // Announce our listen addresses as provider addresses so other
+                // IPFS peers can dial us back over the DHT.
+                swarm.add_external_address(address);
+            }
+            SwarmEvent::ListenerError { error, .. } => {
+                warn!(error = %error, "{}", i18n::t("embedded-listener-error"));
+            }
+            SwarmEvent::ConnectionEstablished {
+                peer_id,
+                endpoint: ConnectedPoint::Dialer { address, .. },
+                ..
+            } => {
+                swarm
+                    .behaviour_mut()
+                    .kad
+                    .add_address(&peer_id, dialable_address(&address));
+            }
+            SwarmEvent::Behaviour(BehaviourEvent::Mdns(mdns::Event::Discovered(peers))) => {
+                let local_id = *swarm.local_peer_id();
+                let mut discovered: HashMap<PeerId, Vec<Multiaddr>> = HashMap::new();
+                for (peer_id, address) in peers {
+                    if peer_id != local_id {
+                        discovered
+                            .entry(peer_id)
+                            .or_default()
+                            .push(dialable_address(&address));
+                    }
+                }
+                for (peer_id, addresses) in discovered {
+                    let tcp: Vec<Multiaddr> = addresses
+                        .iter()
+                        .filter(|address| address.iter().any(|p| matches!(p, Protocol::Tcp(_))))
+                        .cloned()
+                        .collect();
+                    let Some(dial) = tcp
+                        .iter()
+                        .find(|address| !is_loopback(address))
+                        .or_else(|| tcp.first())
+                        .cloned()
+                    else {
+                        continue;
+                    };
+                    debug!(
+                        %peer_id,
+                        %dial,
+                        "{}",
+                        i18n::t("embedded-mdns-discovered")
+                    );
+                    remember_peer(&self.local_peers, peer_id);
+                    for address in &tcp {
+                        swarm
+                            .behaviour_mut()
+                            .kad
+                            .add_address(&peer_id, address.clone());
+                    }
+                    if swarm
+                        .connected_peers()
+                        .any(|connected| *connected == peer_id)
+                    {
+                        continue;
+                    }
+                    let _ = swarm.dial(
+                        DialOpts::peer_id(peer_id)
+                            .addresses(vec![dial])
+                            .condition(PeerCondition::DisconnectedAndNotDialing)
+                            .build(),
+                    );
+                }
+            }
+            SwarmEvent::Behaviour(BehaviourEvent::Kad(kad::Event::OutboundQueryProgressed {
+                id,
+                result,
+                step,
+                ..
+            })) => self.on_kad_event(id, result, step.last, swarm),
+            _ => {}
+        }
+    }
+
+    fn on_kad_event(
+        &mut self,
+        id: kad::QueryId,
+        result: kad::QueryResult,
+        last_step: bool,
+        swarm: &mut Swarm<Behaviour>,
+    ) {
+        match result {
+            kad::QueryResult::GetRecord(Ok(kad::GetRecordOk::FoundRecord(record))) => {
+                if let Some(sink) = self.record_queries.get(&id) {
+                    let _ = sink.send(record.record.value);
+                }
+            }
+            kad::QueryResult::GetRecord(Ok(kad::GetRecordOk::FinishedWithNoAdditionalRecord {
+                ..
+            })) => {
+                self.record_queries.remove(&id);
+            }
+            kad::QueryResult::GetRecord(Err(_error)) => {
+                self.record_queries.remove(&id);
+            }
+            kad::QueryResult::GetProviders(Ok(kad::GetProvidersOk::FoundProviders {
+                providers,
+                ..
+            })) => {
+                if let Some(sink) = self.provider_queries.get(&id) {
+                    for peer in providers {
+                        // Dial while the query is still alive, because kad keeps
+                        // provider-record addresses on the query and drops them
+                        // when it finishes.
+                        if !swarm.connected_peers().any(|connected| *connected == peer) {
+                            let _ = swarm.dial(
+                                DialOpts::peer_id(peer)
+                                    .condition(PeerCondition::Disconnected)
+                                    .build(),
+                            );
+                        }
+                        let _ = sink.send(peer);
+                    }
+                }
+            }
+            kad::QueryResult::GetProviders(Ok(
+                kad::GetProvidersOk::FinishedWithNoAdditionalRecord { .. },
+            )) => {
+                self.provider_queries.remove(&id);
+            }
+            kad::QueryResult::GetProviders(Err(_error)) => {
+                self.provider_queries.remove(&id);
+            }
+            kad::QueryResult::PutRecord(Ok(outcome)) => {
+                self.pending_puts.remove(&outcome.key.to_vec());
+                debug!(
+                    kind = "record",
+                    "{}",
+                    i18n::t("embedded-dht-publish-complete")
+                );
+            }
+            kad::QueryResult::PutRecord(Err(error)) => self.on_put_error(&error),
+            kad::QueryResult::StartProviding(Ok(outcome)) => {
+                self.pending_provides.remove(&outcome.key.to_vec());
+                debug!(
+                    kind = "provider",
+                    key = %hex::encode(outcome.key.to_vec()),
+                    "{}",
+                    i18n::t("embedded-dht-publish-complete")
+                );
+            }
+            kad::QueryResult::StartProviding(Err(error)) => {
+                self.on_provide_error(&error);
+            }
+            kad::QueryResult::RepublishRecord(Err(error)) => {
+                warn!(
+                    kind = "record",
+                    %error,
+                    "{}",
+                    i18n::t("embedded-dht-publish-failed")
+                );
+            }
+            kad::QueryResult::RepublishProvider(Err(error)) => {
+                warn!(
+                    kind = "provider",
+                    %error,
+                    "{}",
+                    i18n::t("embedded-dht-publish-failed")
+                );
+            }
+            kad::QueryResult::Bootstrap(Ok(_)) => {
+                if last_step {
+                    self.mark_dht_ready(swarm);
+                }
+            }
+            kad::QueryResult::Bootstrap(Err(error)) => {
+                debug!(
+                    %error,
+                    "{}",
+                    i18n::t("embedded-dht-bootstrap-incomplete")
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn on_provide_error(&mut self, error: &kad::AddProviderError) {
+        let key = error.key().to_vec();
+        if let Some(pending) = self.pending_provides.get_mut(&key) {
+            if pending.attempts < DHT_PUT_RETRY_ATTEMPTS {
+                pending.due = Some(tokio::time::Instant::now() + put_retry_delay(pending.attempts));
+                debug!(
+                    kind = "provider",
+                    attempts = pending.attempts,
+                    %error,
+                    "{}",
+                    i18n::t("embedded-dht-retrying")
+                );
+                return;
+            }
+            self.pending_provides.remove(&key);
+        }
+        warn!(
+            kind = "provider",
+            %error,
+            "{}",
+            i18n::t("embedded-dht-publish-failed")
+        );
+    }
+
+    fn on_put_error(&mut self, error: &kad::PutRecordError) {
+        let (replicated, needed) = match &error {
+            kad::PutRecordError::QuorumFailed {
+                success, quorum, ..
+            }
+            | kad::PutRecordError::Timeout {
+                success, quorum, ..
+            } => (success.len(), quorum.get()),
+        };
+        let key = error.key().to_vec();
+        if let Some(pending) = self.pending_puts.get_mut(&key) {
+            if pending.attempts < DHT_PUT_RETRY_ATTEMPTS {
+                pending.due = Some(tokio::time::Instant::now() + put_retry_delay(pending.attempts));
+                debug!(
+                    kind = "record",
+                    replicated,
+                    needed,
+                    attempts = pending.attempts,
+                    error = %error,
+                    "{}",
+                    i18n::t("embedded-dht-retrying")
+                );
+                return;
+            }
+            self.pending_puts.remove(&key);
+        }
+        warn!(
+            kind = "record",
+            replicated,
+            needed,
+            error = %error,
+            "{}",
+            i18n::t("embedded-dht-publish-failed")
+        );
+    }
+}
+
 async fn run_swarm(
     mut swarm: Swarm<Behaviour>,
     mut commands: mpsc::UnboundedReceiver<Command>,
@@ -448,22 +1052,29 @@ async fn run_swarm(
     control: Control,
     store: Arc<BlockStore>,
     wants: Arc<Wants>,
+    local_peers: Arc<Mutex<Vec<PeerId>>>,
 ) {
-    let mut record_queries: HashMap<kad::QueryId, mpsc::UnboundedSender<Vec<u8>>> = HashMap::new();
-    let mut provider_queries: HashMap<kad::QueryId, mpsc::UnboundedSender<PeerId>> = HashMap::new();
+    let mut state = SwarmState {
+        local_peers,
+        ..SwarmState::default()
+    };
     let serve_slots = Arc::new(Semaphore::new(MAX_INBOUND_SERVES));
+    let ready_deadline = tokio::time::sleep(DHT_READY_WAIT);
+    tokio::pin!(ready_deadline);
+    let mut retry_tick = tokio::time::interval(Duration::from_secs(1));
+    retry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         tokio::select! {
-            event = swarm.select_next_some() => {
-                handle_swarm_event(event, &mut swarm, &mut record_queries, &mut provider_queries);
-            }
-            Some(command) = commands.recv() => {
-                handle_command(command, &mut swarm, &mut record_queries, &mut provider_queries);
-            }
+            event = swarm.select_next_some() => state.on_event(event, &mut swarm),
+            Some(command) = commands.recv() => state.on_command(command, &mut swarm),
             Some((peer, stream)) = incoming.next() => {
                 let Ok(slot) = Arc::clone(&serve_slots).try_acquire_owned() else {
-                    debug!(%peer, "dropping inbound bitswap stream: too many concurrent streams");
+                    debug!(
+                        %peer,
+                        "{}",
+                        i18n::t("embedded-bitswap-stream-limit")
+                    );
                     continue;
                 };
                 let mut control = control.clone();
@@ -474,154 +1085,8 @@ async fn run_swarm(
                     handle_inbound_stream(stream, peer, &mut control, &store, &wants).await;
                 });
             }
-        }
-    }
-}
-
-fn handle_swarm_event(
-    event: SwarmEvent<BehaviourEvent>,
-    swarm: &mut Swarm<Behaviour>,
-    record_queries: &mut HashMap<kad::QueryId, mpsc::UnboundedSender<Vec<u8>>>,
-    provider_queries: &mut HashMap<kad::QueryId, mpsc::UnboundedSender<PeerId>>,
-) {
-    match event {
-        SwarmEvent::NewListenAddr { address, .. } => {
-            info!(%address, "embedded IPFS peer listening");
-        }
-        SwarmEvent::ListenerError { error, .. } => {
-            warn!(error = %error, "embedded IPFS listener error");
-        }
-        SwarmEvent::ConnectionEstablished {
-            peer_id, endpoint, ..
-        } => {
-            debug!(%peer_id, ?endpoint, "connected to IPFS peer");
-            if let ConnectedPoint::Dialer { address, .. } = &endpoint {
-                swarm
-                    .behaviour_mut()
-                    .kad
-                    .add_address(&peer_id, dialable_address(address));
-            }
-        }
-        SwarmEvent::ConnectionClosed {
-            peer_id,
-            num_established,
-            cause,
-            ..
-        } => {
-            debug!(%peer_id, num_established, ?cause, "IPFS peer disconnected");
-        }
-        SwarmEvent::OutgoingConnectionError { peer_id, error, .. } => {
-            debug!(?peer_id, error = %error, "outgoing IPFS connection failed");
-        }
-        SwarmEvent::Behaviour(BehaviourEvent::Identify(identify::Event::Received {
-            peer_id,
-            ..
-        })) => {
-            debug!(%peer_id, "identified IPFS peer");
-        }
-        SwarmEvent::Behaviour(BehaviourEvent::Kad(kad::Event::OutboundQueryProgressed {
-            id,
-            result,
-            ..
-        })) => match result {
-            kad::QueryResult::GetRecord(Ok(kad::GetRecordOk::FoundRecord(record))) => {
-                if let Some(sink) = record_queries.get(&id) {
-                    let _ = sink.send(record.record.value);
-                }
-            }
-            kad::QueryResult::GetRecord(Ok(kad::GetRecordOk::FinishedWithNoAdditionalRecord {
-                ..
-            })) => {
-                record_queries.remove(&id);
-            }
-            kad::QueryResult::GetRecord(Err(error)) => {
-                record_queries.remove(&id);
-                debug!(%error, "DHT record lookup finished without a record");
-            }
-            kad::QueryResult::GetProviders(Ok(kad::GetProvidersOk::FoundProviders {
-                providers,
-                ..
-            })) => {
-                if let Some(sink) = provider_queries.get(&id) {
-                    for peer in providers {
-                        let _ = sink.send(peer);
-                    }
-                }
-            }
-            kad::QueryResult::GetProviders(Ok(
-                kad::GetProvidersOk::FinishedWithNoAdditionalRecord { .. },
-            )) => {
-                provider_queries.remove(&id);
-            }
-            kad::QueryResult::GetProviders(Err(error)) => {
-                provider_queries.remove(&id);
-                debug!(%error, "DHT provider lookup failed");
-            }
-            kad::QueryResult::PutRecord(Ok(outcome)) => {
-                debug!(key = ?outcome.key, "DHT record replicated");
-            }
-            kad::QueryResult::PutRecord(Err(error)) => {
-                warn!(%error, "DHT record replication failed");
-            }
-            kad::QueryResult::StartProviding(Ok(_)) => {
-                debug!("DHT provider announcement complete");
-            }
-            kad::QueryResult::StartProviding(Err(error)) => {
-                warn!(%error, "DHT provider announcement failed");
-            }
-            kad::QueryResult::RepublishRecord(Err(error)) => {
-                warn!(%error, "DHT record re-publish failed");
-            }
-            kad::QueryResult::RepublishProvider(Err(error)) => {
-                warn!(%error, "DHT provider re-announcement failed");
-            }
-            kad::QueryResult::Bootstrap(Err(error)) => {
-                debug!(%error, "DHT bootstrap did not complete");
-            }
-            _ => {}
-        },
-        _ => {}
-    }
-}
-
-fn handle_command(
-    command: Command,
-    swarm: &mut Swarm<Behaviour>,
-    record_queries: &mut HashMap<kad::QueryId, mpsc::UnboundedSender<Vec<u8>>>,
-    provider_queries: &mut HashMap<kad::QueryId, mpsc::UnboundedSender<PeerId>>,
-) {
-    match command {
-        Command::ConnectedPeers(reply) => {
-            let _ = reply.send(swarm.connected_peers().copied().collect());
-        }
-        Command::GetProviders { key, sink } => {
-            let query = swarm
-                .behaviour_mut()
-                .kad
-                .get_providers(kad::RecordKey::from(key));
-            provider_queries.insert(query, sink);
-        }
-        Command::GetRecord { key, sink } => {
-            let query = swarm
-                .behaviour_mut()
-                .kad
-                .get_record(kad::RecordKey::from(key));
-            record_queries.insert(query, sink);
-        }
-        Command::PutRecord { key, value } => {
-            let record = Record::new(kad::RecordKey::from(key), value);
-            if let Err(error) = swarm.behaviour_mut().kad.put_record(record, DHT_PUT_QUORUM) {
-                warn!(%error, "DHT record publish failed");
-            }
-        }
-        Command::Provide { key } => {
-            if let Err(error) = swarm
-                .behaviour_mut()
-                .kad
-                .start_providing(kad::RecordKey::from(key))
-            {
-                warn!(%error, "DHT provider announcement failed");
-            }
+            () = &mut ready_deadline, if !state.dht_ready => state.mark_dht_ready(&mut swarm),
+            _ = retry_tick.tick() => state.retry_due(&mut swarm),
         }
     }
 }
@@ -698,9 +1163,11 @@ impl Wants {
         let Ok(hash) = Multihash::<64>::wrap(MULTIHASH_SHA2_256, &Sha256::digest(data)) else {
             return false;
         };
-        self.take_waiters(&hash.to_bytes())
-            .into_iter()
-            .any(|waiter| waiter.reply.send(Delivery::Block(data.to_vec())).is_ok())
+        let mut delivered = false;
+        for waiter in self.take_waiters(&hash.to_bytes()) {
+            delivered |= waiter.reply.send(Delivery::Block(data.to_vec())).is_ok();
+        }
+        delivered
     }
 
     fn deliver_dont_have(&self, cid: &Cid, peer: PeerId) {
@@ -733,28 +1200,82 @@ impl Wants {
 
 // ── Bitswap client ──────────────────────────────────────────────────────────
 
+/// Log a failed peer fetch and schedule one retry when the failure may be
+/// transient. A `DONT_HAVE` reply is definitive and not retried.
+fn record_peer_failure(
+    cid: &Cid,
+    error: PeerFetchError,
+    retried: &mut HashSet<PeerId>,
+    retry: &mut Vec<PeerId>,
+) {
+    match error {
+        PeerFetchError::DoesNotHave(peer) => debug!(
+            %cid,
+            %peer,
+            reason = "dont-have",
+            "{}",
+            i18n::t("embedded-block-peer-failed")
+        ),
+        PeerFetchError::Failed { peer, error } => {
+            debug!(
+                %cid,
+                %peer,
+                error = %format!("{error:#}"),
+                "{}",
+                i18n::t("embedded-block-peer-failed")
+            );
+            if retried.insert(peer) {
+                retry.push(peer);
+            }
+        }
+    }
+}
+
+/// Why one peer did not deliver a block.
+enum PeerFetchError {
+    /// The peer explicitly replied `DONT_HAVE`; asking it again is pointless.
+    DoesNotHave(PeerId),
+    /// The want could not be sent, or the peer failed to answer in time.
+    Failed { peer: PeerId, error: anyhow::Error },
+}
+
 /// Ask one peer for `cid` and wait for the block on the peer's reply stream.
 async fn fetch_block_from_peer(
     control: &mut Control,
     wants: &Arc<Wants>,
     peer: PeerId,
     cid: Cid,
-) -> Result<Vec<u8>> {
-    let (guard, reply) = wants.register(&cid, peer);
-    send_want(control, peer, &cid, false)
-        .await
-        .with_context(|| format!("sending a bitswap wantlist to {peer}"))?;
+) -> std::result::Result<Vec<u8>, PeerFetchError> {
+    let (guard, mut reply) = wants.register(&cid, peer);
+    if let Err(error) = send_want(control, peer, &cid, false).await {
+        // Another peer may already have delivered the block while this want
+        // was being sent; use it if so.
+        if let Ok(Delivery::Block(bytes)) = reply.try_recv() {
+            return Ok(bytes);
+        }
+        drop(guard);
+        return Err(PeerFetchError::Failed {
+            peer,
+            error: error.context(format!("sending a bitswap wantlist to {peer}")),
+        });
+    }
     let outcome = tokio::time::timeout(BITSWAP_PEER_TIMEOUT, reply).await;
     drop(guard);
     let _ = send_want(control, peer, &cid, true).await;
     match outcome {
         Ok(Ok(Delivery::Block(bytes))) => Ok(bytes),
-        Ok(Ok(Delivery::DontHave)) => bail!("{peer} does not have block {cid}"),
-        Ok(Err(_)) => bail!("the bitswap reply for {cid} from {peer} was cancelled"),
-        Err(_) => bail!(
-            "{peer} did not deliver {cid} within {}s",
-            BITSWAP_PEER_TIMEOUT.as_secs()
-        ),
+        Ok(Ok(Delivery::DontHave)) => Err(PeerFetchError::DoesNotHave(peer)),
+        Ok(Err(_)) => Err(PeerFetchError::Failed {
+            peer,
+            error: anyhow!("the bitswap reply for {cid} from {peer} was cancelled"),
+        }),
+        Err(_) => Err(PeerFetchError::Failed {
+            peer,
+            error: anyhow!(
+                "{peer} did not deliver {cid} within {}s",
+                BITSWAP_PEER_TIMEOUT.as_secs()
+            ),
+        }),
     }
 }
 
@@ -774,7 +1295,12 @@ async fn handle_inbound_stream(
             Ok(Some(message)) => message,
             Ok(None) => return,
             Err(error) => {
-                debug!(%peer, error = %format!("{error:#}"), "bitswap stream read failed");
+                debug!(
+                    %peer,
+                    error = %format!("{error:#}"),
+                    "{}",
+                    i18n::t("embedded-bitswap-stream-read-failed")
+                );
                 return;
             }
         };
@@ -803,10 +1329,13 @@ async fn handle_inbound_stream(
 }
 
 fn deliver_block(peer: PeerId, wants: &Wants, data: &[u8]) {
-    if wants.deliver_block(data) {
-        debug!(%peer, bytes = data.len(), "received wanted block over IPFS");
-    } else {
-        debug!(%peer, bytes = data.len(), "ignoring unsolicited bitswap block");
+    if !wants.deliver_block(data) {
+        debug!(
+            %peer,
+            bytes = data.len(),
+            "{}",
+            i18n::t("embedded-bitswap-unsolicited-block")
+        );
     }
 }
 
@@ -844,17 +1373,38 @@ async fn answer_wantlist(
                         });
                     }
                     Ok(_) => {
-                        debug!(%cid, "not serving block: above the served block size limit");
+                        debug!(
+                            %cid,
+                            reason = "too-large",
+                            "{}",
+                            i18n::t("embedded-serve-skipped")
+                        );
                         if entry.send_dont_have == Some(true) {
                             presences.push(block_presence(&cid, 1));
                         }
                     }
                     Err(error) => {
-                        debug!(%cid, error = %format!("{error:#}"), "reading pinned block failed");
+                        debug!(
+                            %cid,
+                            reason = "read-failed",
+                            error = %format!("{error:#}"),
+                            "{}",
+                            i18n::t("embedded-serve-skipped")
+                        );
                     }
                 }
             }
         } else if entry.send_dont_have == Some(true) {
+            debug!(
+                %cid,
+                reason = if store.has_block(&cid) {
+                    "unreachable"
+                } else {
+                    "missing"
+                },
+                "{}",
+                i18n::t("embedded-serve-skipped")
+            );
             presences.push(block_presence(&cid, 1));
         }
     }
@@ -867,7 +1417,12 @@ async fn answer_wantlist(
         ..BitswapMessage::default()
     };
     if let Err(error) = send_message(control, peer, &reply).await {
-        debug!(%peer, error = %format!("{error:#}"), "sending a bitswap reply failed");
+        debug!(
+            %peer,
+            error = %format!("{error:#}"),
+            "{}",
+            i18n::t("embedded-bitswap-reply-failed")
+        );
     }
 }
 

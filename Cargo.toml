@@ -33,7 +33,7 @@ fluent = "0.17"
 blake3 = "1"
 hex = "0.4"
 ipld-core = { version = "0.4", features = ["serde"] }
-libp2p = { version = "0.57", default-features = false, features = ["tokio", "tcp", "noise", "yamux", "dns", "identify", "kad", "ed25519", "ecdsa", "secp256k1", "rsa", "macros"] }
+libp2p = { version = "0.57", default-features = false, features = ["tokio", "tcp", "noise", "yamux", "dns", "identify", "kad", "mdns", "relay", "ed25519", "ecdsa", "secp256k1", "rsa", "macros"] }
 libp2p-identity = "0.3"
 libp2p-stream = "0.5.0-alpha"
 ma-core = { version = "^0.18", default-features = false, features = ["config", "kubo", "iroh", "acl"] }

@@ -19,6 +19,7 @@ use tracing::{debug, warn};
 
 use super::limits::Limits;
 use super::{ipns, unixfs};
+use crate::i18n;
 
 /// DAG-CBOR multicodec.
 pub const CODEC_DAG_CBOR: u64 = 0x71;
@@ -112,13 +113,17 @@ impl BlockStore {
         match self.gc() {
             Ok(removed) => debug!(
                 removed,
-                incoming, limit, "block store over quota: reclaimed unreferenced blocks"
+                incoming,
+                limit,
+                "{}",
+                i18n::t("embedded-store-quota-reclaimed")
             ),
             Err(error) => warn!(
                 error = %format!("{error:#}"),
                 incoming,
                 limit,
-                "block store gc failed while making room for a new block"
+                "{}",
+                i18n::t("embedded-store-gc-failed")
             ),
         }
         if incoming <= limit {
@@ -144,6 +149,9 @@ impl BlockStore {
         if !self.block_path(&hash).exists() {
             self.ensure_capacity(bytes.len() as u64)?;
             self.write_block_file(&hash, bytes)?;
+            // A newly stored block may be a link beneath a pinned root, so the
+            // cached set of content this node serves is no longer complete.
+            self.invalidate_reachable();
         }
         Ok(hash)
     }
@@ -254,7 +262,7 @@ impl BlockStore {
         if changed {
             write_pin_file(&self.root, &snapshot)?;
             self.invalidate_reachable();
-            debug!(cid, "embedded pin added");
+            debug!(%cid, "{}", i18n::t("embedded-pin-updated"));
         }
         Ok(())
     }
@@ -271,7 +279,7 @@ impl BlockStore {
         if changed {
             write_pin_file(&self.root, &snapshot)?;
             self.invalidate_reachable();
-            debug!(old, new, "embedded pin updated");
+            debug!(%old, %new, "{}", i18n::t("embedded-pin-updated"));
         }
         Ok(())
     }
@@ -283,6 +291,24 @@ impl BlockStore {
             .iter()
             .cloned()
             .collect()
+    }
+
+    /// Every pinned root CID: the unnamed pin set plus the named pins.
+    pub fn pinned_roots(&self) -> Vec<String> {
+        let mut roots = self.pins();
+        let named: Vec<String> = self
+            .named_pins
+            .lock()
+            .expect("named-pin lock poisoned")
+            .values()
+            .cloned()
+            .collect();
+        for cid in named {
+            if !roots.contains(&cid) {
+                roots.push(cid);
+            }
+        }
+        roots
     }
 
     /// Pin `cid` under `name`, replacing any previous CID pinned under the
@@ -300,7 +326,7 @@ impl BlockStore {
         if changed {
             write_named_pin_file(&self.root, &snapshot)?;
             self.invalidate_reachable();
-            debug!(name, cid, "embedded named pin set");
+            debug!(%name, %cid, "{}", i18n::t("embedded-pin-updated"));
         }
         Ok(())
     }
@@ -338,7 +364,7 @@ impl BlockStore {
         *self.used_bytes.lock().expect("used-bytes lock poisoned") = used;
         self.invalidate_reachable();
         if removed > 0 {
-            debug!(removed, used, "embedded block store gc removed blocks");
+            debug!(removed, used, "{}", i18n::t("embedded-gc-removed"));
         }
         Ok(removed)
     }
@@ -549,6 +575,20 @@ mod tests {
         let c = store.put_unixfs_file(b"same").unwrap();
         assert_ne!(a, b);
         assert_eq!(b, c);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn pinned_roots_include_unnamed_and_named_pins() {
+        let root = temp_root("pinned-roots");
+        let store = BlockStore::open(&root, Limits::default()).unwrap();
+        let plain = store.put_block(b"plain", CODEC_DAG_CBOR).unwrap();
+        let named = store.put_block(b"named", CODEC_DAG_CBOR).unwrap();
+        store.pin_add(&plain).unwrap();
+        store.pin_named("doc", &named).unwrap();
+        let roots = store.pinned_roots();
+        assert!(roots.contains(&plain));
+        assert!(roots.contains(&named));
         let _ = fs::remove_dir_all(root);
     }
 }

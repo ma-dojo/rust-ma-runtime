@@ -94,8 +94,9 @@ const DEFAULT_BOOTSTRAP_PEERS: &[&str] = &[
 /// Start the embedded node's libp2p network layer with the runtime's own IPNS
 /// key, so its libp2p peer ID equals its `did:ma` name.
 ///
-/// `embedded_bootstrap_peers` replaces the public bootstrap list; see
-/// [`NetworkConfig`] for the other network keys.
+/// `embedded_bootstrap_peers` adds peers (e.g. a local Kubo or another runtime)
+/// on top of the public bootstrap list; see [`NetworkConfig`] for the other
+/// network keys.
 pub fn start_embedded_network(config: &Config, secret: &[u8; 32]) -> Result<()> {
     let Some(node) = embedded() else {
         return Ok(());
@@ -111,24 +112,27 @@ pub fn start_embedded_network(config: &Config, secret: &[u8; 32]) -> Result<()> 
     })
 }
 
+/// The public bootstrap peers plus any `embedded_bootstrap_peers` from config.
 fn bootstrap_peers(config: &Config) -> Result<Vec<String>> {
-    let Some(value) = config.extra.get("embedded_bootstrap_peers") else {
-        return Ok(DEFAULT_BOOTSTRAP_PEERS
-            .iter()
-            .map(|address| (*address).to_string())
-            .collect());
+    let mut peers: Vec<String> = DEFAULT_BOOTSTRAP_PEERS
+        .iter()
+        .map(|address| (*address).to_string())
+        .collect();
+    let Some(extra) = config.extra.get("embedded_bootstrap_peers") else {
+        return Ok(peers);
     };
-    let Some(sequence) = value.as_sequence() else {
+    let Some(sequence) = extra.as_sequence() else {
         bail!("embedded_bootstrap_peers must be a YAML list of multiaddrs");
     };
-    sequence
-        .iter()
-        .map(|entry| {
-            entry.as_str().map(str::to_string).ok_or_else(|| {
-                anyhow!("embedded_bootstrap_peers entries must be multiaddr strings")
-            })
-        })
-        .collect()
+    for entry in sequence {
+        let address = entry
+            .as_str()
+            .ok_or_else(|| anyhow!("embedded_bootstrap_peers entries must be multiaddr strings"))?;
+        if !peers.iter().any(|known| known == address) {
+            peers.push(address.to_string());
+        }
+    }
+    Ok(peers)
 }
 
 /// Build the [`Limits`] for the embedded node from config.yaml.

@@ -16,6 +16,7 @@ pub mod unixfs;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use cid::Cid;
@@ -23,7 +24,15 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use tracing::debug;
 
+use crate::i18n;
+
 pub use limits::Limits;
+
+/// How long an IPNS record lookup may take when resolving a name.
+const IPNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long publishing waits for a prior sequence number on IPFS before giving
+/// up and starting from zero.
+const IPNS_SEQUENCE_LOOKUP_TIMEOUT: Duration = Duration::from_secs(6);
 use network::Network;
 pub use network::NetworkConfig;
 use store::{BlockStore, CODEC_DAG_CBOR};
@@ -78,7 +87,29 @@ impl EmbeddedNode {
         let network = Network::spawn(config, Arc::clone(&self.store))?;
         self.network
             .set(network)
-            .map_err(|_| anyhow!("the embedded network layer is already running"))
+            .map_err(|_| anyhow!("the embedded network layer is already running"))?;
+        for cid in self.store.pinned_roots() {
+            self.provide(&cid);
+        }
+        Ok(())
+    }
+
+    /// Announce this node as a provider of `cid` on IPFS, when the network
+    /// layer is running. Best effort: failures are logged by the swarm task.
+    fn provide(&self, cid: &str) {
+        let Some(network) = self.network.get() else {
+            return;
+        };
+        match parse_cid(cid) {
+            Ok(parsed) => network.provide_blocking(&parsed),
+            Err(error) => debug!(
+                %cid,
+                kind = "provider",
+                error = %format!("{error:#}"),
+                "{}",
+                i18n::t("embedded-dht-publish-failed")
+            ),
+        }
     }
 
     /// Directory holding blocks, pins and IPNS records.
@@ -129,7 +160,12 @@ impl EmbeddedNode {
                     .fetch_block_blocking(cid)
                     .with_context(|| format!("fetching {cid} over IPFS"))?;
                 self.store.put_fetched_block(cid, &bytes)?;
-                debug!(%cid, bytes = bytes.len(), "embedded block fetched over IPFS");
+                debug!(
+                    %cid,
+                    bytes = bytes.len(),
+                    "{}",
+                    i18n::t("embedded-block-fetched")
+                );
                 Ok(bytes)
             }
         }
@@ -158,6 +194,7 @@ impl EmbeddedNode {
         let cid = self.store.put_unixfs_file(data)?;
         if pin {
             self.store.pin_add(&cid)?;
+            self.provide(&cid);
         }
         Ok(cid)
     }
@@ -195,17 +232,23 @@ impl EmbeddedNode {
     }
 
     pub fn pin_add(&self, cid: &str) -> Result<()> {
-        self.store.pin_add(cid)
+        self.store.pin_add(cid)?;
+        self.provide(cid);
+        Ok(())
     }
 
     pub fn pin_update(&self, old: &str, new: &str) -> Result<()> {
-        self.store.pin_update(old, new)
+        self.store.pin_update(old, new)?;
+        self.provide(new);
+        Ok(())
     }
 
     /// Pin `cid` under `name`, replacing the previous CID pinned under that
     /// name (used for mutable documents like DID documents).
     pub fn pin_named(&self, name: &str, cid: &str) -> Result<()> {
-        self.store.pin_named(name, cid)
+        self.store.pin_named(name, cid)?;
+        self.provide(cid);
+        Ok(())
     }
 
     /// Resolve an `/ipfs/<cid>`, `/ipns/<name>` or bare-CID path to a CID.
@@ -270,13 +313,17 @@ impl EmbeddedNode {
         self.store.save_local_ipns(&name_bytes, &record)?;
         if let Some(network) = self.network.get() {
             network.publish_ipns_blocking(&name_bytes, &record);
-            if let Ok(cid) = parse_cid(&value_to_cid(&value)) {
-                network.provide_blocking(&cid);
-            }
         }
+        self.provide(&value_to_cid(&value));
         let name = ma_core::ipns_from_secret(*secret)
             .context("failed to derive the IPNS name from the secret")?;
-        debug!(%name, sequence, %value, "embedded IPNS record published");
+        debug!(
+            %name,
+            sequence,
+            %value,
+            "{}",
+            i18n::t("embedded-ipns-published")
+        );
         Ok(value)
     }
 
@@ -286,7 +333,9 @@ impl EmbeddedNode {
     /// yet.
     fn remote_ipns_sequence(&self, name_bytes: &[u8]) -> Option<u64> {
         let network = self.network.get()?;
-        let records = network.ipns_records_blocking(name_bytes).ok()?;
+        let records = network
+            .ipns_records_blocking(name_bytes, IPNS_SEQUENCE_LOOKUP_TIMEOUT)
+            .ok()?;
         let now = time::OffsetDateTime::now_utc();
         records
             .iter()
@@ -306,8 +355,10 @@ impl EmbeddedNode {
                 Err(error) => {
                     debug!(
                         name,
+                        source = "local",
                         error = %format!("{error:#}"),
-                        "local IPNS record is not usable; looking the name up on IPFS"
+                        "{}",
+                        i18n::t("embedded-ipns-record-rejected")
                     );
                 }
             }
@@ -315,13 +366,14 @@ impl EmbeddedNode {
         let Some(network) = self.network.get() else {
             return Ok(None);
         };
-        let records = match network.ipns_records_blocking(&name_bytes) {
+        let records = match network.ipns_records_blocking(&name_bytes, IPNS_LOOKUP_TIMEOUT) {
             Ok(records) => records,
             Err(error) => {
                 debug!(
                     name,
                     error = %format!("{error:#}"),
-                    "IPNS lookup on IPFS failed"
+                    "{}",
+                    i18n::t("embedded-ipns-lookup-failed")
                 );
                 return Ok(None);
             }
@@ -340,8 +392,10 @@ impl EmbeddedNode {
                 Err(error) => {
                     debug!(
                         name,
+                        source = "network",
                         error = %format!("{error:#}"),
-                        "ignoring invalid IPNS record from IPFS"
+                        "{}",
+                        i18n::t("embedded-ipns-record-rejected")
                     );
                 }
             }
@@ -350,12 +404,6 @@ impl EmbeddedNode {
             return Ok(None);
         };
         self.store.save_local_ipns(&name_bytes, &bytes)?;
-        debug!(
-            name,
-            sequence = record.sequence,
-            value = %record.value,
-            "resolved IPNS record from IPFS"
-        );
         Ok(Some(record.value))
     }
 }

@@ -64,13 +64,21 @@ A minimal status HTTP server runs on `127.0.0.1:5003` (configurable).
   fetched from IPFS peers or fail honestly.
 - **Embedded node: lean, opt-in hosting.** Content is served over Bitswap for
   blocks reachable from this node's own pins only (never cached foreign
-  blocks), capped at 4 MiB per block and 64 concurrent inbound streams. IPNS
-  records are replicated to the DHT (quorum 3) and the announced target CID is
-  provided. The DHT runs in **client mode by default** (`embedded_dht_mode:
-  client`): it publishes its own records/providers and queries others, but does
-  not answer inbound DHT queries or store third-party records;
-  `embedded_dht_mode: server` opts in. The peer identity is the runtime's
-  `ipns_secret_key`, so its libp2p PeerId equals its `did:ma` IPNS name.
+  blocks), capped at 4 MiB per block and 64 concurrent inbound streams. Every
+  pinned root (and the IPNS target CID) is announced to the DHT as a provider
+  record, with retries while it looks transient. IPNS records are replicated to
+  the DHT (quorum 3). The DHT runs in **client mode by default**
+  (`embedded_dht_mode: client`): it publishes its own records/providers and
+  queries others, but does not answer inbound DHT queries or store third-party
+  records; `embedded_dht_mode: server` opts in. The peer identity is the
+  runtime's `ipns_secret_key`, so its libp2p PeerId equals its `did:ma` IPNS
+  name. Local peers are found via mDNS and dialled directly; remote peers are
+  found through DHT provider records and fetched with Bitswap (a circuit relay
+  client transport is present for relayed addresses, but this node does not
+  make a relay reservation of its own). DHT publications are deferred until
+  bootstrap completes (or 15 s), because a put issued earlier cannot reach a
+  quorum. Routine store, peer and DHT events are logged at `debug`; `info` is
+  limited to startup and lifecycle.
 - **Entry/start room naming is world-profile owned.** The runtime does not
   write or interpret a manifest `start` key; `root` remains its default root
   config key (`{our_did}#root`). Lambda-ma's `#root` actor derives its
@@ -274,7 +282,7 @@ These live in `config.extra` (plain YAML keys in `ma.yaml`):
 | `embedded_data_dir` | string | next to the log file (`$XDG_DATA_HOME/ma/ipfs`) | Shared block store, pins and local IPNS records |
 | `embedded_max_store_bytes` | u64 | 256 MiB | Quota for cached (unpinned) blocks; pinned content is exempt |
 | `embedded_dht_mode` | string | `client` | `client` or `server` |
-| `embedded_bootstrap_peers` | list of multiaddrs | public `bootstrap.libp2p.io` peers | Peers to dial and use for DHT bootstrapping; `[]` disables bootstrap |
+| `embedded_bootstrap_peers` | list of multiaddrs | none | Extra peers to dial and use for DHT bootstrapping, added to the public `bootstrap.libp2p.io` peers; `[]` adds none (the public peers remain) |
 | `embedded_swarm_port` | u16 | `0` (dial-only) | TCP port to listen on for IPFS peers, e.g. `4011` (avoid Kubo's `4001`) |
 
 ### Config key categories
