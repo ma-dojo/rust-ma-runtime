@@ -227,7 +227,7 @@ mod tests {
     use super::*;
     use serde::{Deserialize, Serialize};
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     fn temp_root(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -395,7 +395,7 @@ mod tests {
     async fn store_quota_reclaims_unpinned_blocks() {
         let root = temp_root("quota-reclaim");
         let limits = Limits {
-            max_store_bytes: 80,
+            max_store_bytes: 60,
             ..Limits::default()
         };
         let node = EmbeddedNode::open_with_limits(&root, limits).unwrap();
@@ -425,7 +425,67 @@ mod tests {
         };
         let node = EmbeddedNode::open_with_limits(&root, limits).unwrap();
         let err = node.add_bytes(vec![1u8; 32], false).await.unwrap_err();
-        assert!(err.to_string().contains("block store is full"), "{err}");
+        assert!(err.to_string().contains("cache quota"), "{err}");
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn pinned_content_is_exempt_from_cache_quota() {
+        let root = temp_root("pinned-exempt");
+        let limits = Limits {
+            max_store_bytes: 100,
+            ..Limits::default()
+        };
+        let node = EmbeddedNode::open_with_limits(&root, limits).unwrap();
+        for byte in 0u8..3 {
+            let data = vec![byte; 32];
+            let cid = node
+                .add_bytes(data.clone(), false)
+                .await
+                .unwrap_or_else(|err| panic!("pinned content must fit: {err}"));
+            node.pin_add(&cid).await.unwrap();
+            assert_eq!(node.cat_bytes(&cid).await.unwrap(), data);
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn large_content_is_chunked_into_small_blocks() {
+        let root = temp_root("chunked");
+        let node = EmbeddedNode::open(&root).unwrap();
+        // A 14 MiB behaviour wasm, like the ones the python actor runtime uses.
+        let size = 14 * 1024 * 1024;
+        let data: Vec<u8> = (0..size).map(|i: u32| (i % 251) as u8).collect();
+        let cid = node.add_bytes(data.clone(), false).await.unwrap();
+        assert_eq!(node.cat_bytes(&cid).await.unwrap(), data);
+
+        // 14 MiB at 256 KiB chunks → 56 leaves + 1 root, every block small.
+        let (blocks, largest) = block_stats(&root);
+        assert_eq!(blocks, 57);
+        assert!(largest < 300_000, "largest block was {largest} bytes");
+
+        // Pinning the root keeps every leaf alive across GC and servable.
+        node.pin_add(&cid).await.unwrap();
+        assert!(node.is_servable(&cid));
+        assert_eq!(node.gc().unwrap(), 0);
+        assert_eq!(node.cat_bytes(&cid).await.unwrap(), data);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    fn block_stats(root: &Path) -> (usize, u64) {
+        let mut count = 0usize;
+        let mut largest = 0u64;
+        for shard in fs::read_dir(root.join("blocks")).unwrap() {
+            let shard = shard.unwrap();
+            if !shard.path().is_dir() {
+                continue;
+            }
+            for entry in fs::read_dir(shard.path()).unwrap() {
+                let entry = entry.unwrap();
+                count += 1;
+                largest = largest.max(entry.metadata().unwrap().len());
+            }
+        }
+        (count, largest)
     }
 }

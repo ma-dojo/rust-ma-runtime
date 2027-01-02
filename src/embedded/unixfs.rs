@@ -1,10 +1,13 @@
 //! Minimal `UnixFS` (`dag-pb`) support.
 //!
-//! The runtime stores behaviour files with Kubo's `add`, which produces
-//! `dag-pb` `UnixFS` files (`CIDv0` for the default profile). The embedded node
-//! writes the same single-chunk form so `ipfs cat` and every gateway can read
-//! what we publish, and reads `UnixFS` files (including chunked ones) so content
-//! added by Kubo remains readable.
+//! The runtime stores behaviour files (wasm modules, scheme sources) with
+//! Kubo's `add`, which produces `dag-pb` `UnixFS` files (`CIDv0` for the
+//! default profile). The embedded node writes the same profile: files up to
+//! [`CHUNK_SIZE`] become a single inline `File` node, larger files are split
+//! into [`CHUNK_SIZE`] leaves linked from a root `File` node. That keeps every
+//! block small regardless of content size, and stays readable by `ipfs cat`
+//! and every gateway. The reader accepts both forms, including content added
+//! by Kubo.
 
 use anyhow::{anyhow, bail, Result};
 use prost::Message;
@@ -13,6 +16,8 @@ use prost::Message;
 pub const CODEC_RAW: u64 = 0x55;
 /// `dag-pb` multicodec: protobuf IPLD node, used by `UnixFS`.
 pub const CODEC_DAG_PB: u64 = 0x70;
+/// Kubo's default fixed chunker size: 256 KiB.
+pub const CHUNK_SIZE: usize = 262_144;
 
 const UNIXFS_RAW: u64 = 0;
 const UNIXFS_FILE: u64 = 2;
@@ -79,6 +84,42 @@ pub fn encode_file(data: &[u8]) -> Vec<u8> {
     let node = PbNode {
         data: Some(unixfs.encode_to_vec()),
         links: Vec::new(),
+    };
+    node.encode_to_vec()
+}
+
+/// A child link for a chunked `UnixFS` file root.
+pub struct FileLink {
+    /// Child CID bytes (for `CIDv0` children this is the raw multihash).
+    pub hash: Vec<u8>,
+    /// Total size of the child block in bytes (the dag-pb `tsize` field).
+    pub tsize: u64,
+    /// Size of the file content contributed by the child.
+    pub filesize: u64,
+}
+
+/// Encode a parent `UnixFS` `File` node linking `links` in order.
+///
+/// Mirrors Kubo's default profile for files larger than the chunker: no inline
+/// data, `filesize` for the whole file and `blocksizes` per child, with one
+/// link per chunk.
+pub fn encode_file_root(links: &[FileLink], filesize: u64) -> Vec<u8> {
+    let unixfs = UnixFsData {
+        r#type: Some(UNIXFS_FILE),
+        filesize: Some(filesize),
+        blocksizes: links.iter().map(|link| link.filesize).collect(),
+        ..UnixFsData::default()
+    };
+    let node = PbNode {
+        data: Some(unixfs.encode_to_vec()),
+        links: links
+            .iter()
+            .map(|link| PbLink {
+                hash: Some(link.hash.clone()),
+                name: Some(String::new()),
+                tsize: Some(link.tsize),
+            })
+            .collect(),
     };
     node.encode_to_vec()
 }

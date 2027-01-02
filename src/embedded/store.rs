@@ -94,20 +94,24 @@ impl BlockStore {
         Ok(())
     }
 
-    /// Reserve room for a new block, reclaiming unreachable blocks if needed.
+    /// Reserve room for a new block.
+    ///
+    /// The quota covers cached (unpinned) blocks. Content the runtime pins is
+    /// its own data and is exempt, so the store can never refuse to hold the
+    /// runtime's manifests, kinds, entities or multi-megabyte behaviour wasm
+    /// because of cache pressure. When the budget is exceeded, unreferenced
+    /// blocks are reclaimed first; after that only a single block larger than
+    /// the whole quota can still fail.
     fn ensure_capacity(&self, incoming: u64) -> Result<()> {
         let limit = self.limits.max_store_bytes;
         if self.used_bytes().saturating_add(incoming) <= limit {
             return Ok(());
         }
         let _ = self.gc();
-        let used = self.used_bytes();
-        if used.saturating_add(incoming) <= limit {
+        if incoming <= limit {
             return Ok(());
         }
-        bail!(
-            "block store is full: {used} bytes used, adding {incoming} would exceed the {limit}-byte limit"
-        );
+        bail!("block of {incoming} bytes exceeds the {limit}-byte block store cache quota");
     }
 
     fn store_block(&self, bytes: &[u8], codec: u64) -> Result<String> {
@@ -134,26 +138,50 @@ impl BlockStore {
         self.store_block(bytes, codec)
     }
 
-    /// Store `bytes` as a `UnixFS` file, matching Kubo's default `ipfs add`
-    /// profile (`dag-pb`, `CIDv0`).
-    pub fn put_unixfs_file(&self, bytes: &[u8]) -> Result<String> {
-        let block = unixfs::encode_file(bytes);
+    /// Store a `dag-pb` block with `CIDv0` (sha2-256) and return its CID.
+    fn store_dag_pb_v0(&self, block: &[u8]) -> Result<Cid> {
         if block.len() as u64 > self.limits.max_store_block_bytes {
             bail!(
-                "UnixFS block of {} bytes exceeds the {}-byte store limit",
+                "UnixFS block of {} bytes exceeds the {}-byte store block limit",
                 block.len(),
                 self.limits.max_store_block_bytes
             );
         }
-        let digest = Sha256::digest(&block);
+        let digest = Sha256::digest(block);
         let hash = Multihash::<64>::wrap(MULTIHASH_SHA2_256, &digest)
             .map_err(|e| anyhow!("failed to build multihash: {e}"))?;
         let cid = Cid::new_v0(hash).map_err(|e| anyhow!("failed to build CIDv0: {e}"))?;
         if !self.block_path(&hash).exists() {
             self.ensure_capacity(block.len() as u64)?;
-            self.write_block_file(&hash, &block)?;
+            self.write_block_file(&hash, block)?;
         }
-        Ok(cid.to_string())
+        Ok(cid)
+    }
+
+    /// Store `bytes` as a `UnixFS` file, matching Kubo's default `ipfs add`
+    /// profile (`dag-pb`, `CIDv0`, 256 KiB chunker).
+    ///
+    /// Content size is not bounded by the block limits: larger files are split
+    /// into [`unixfs::CHUNK_SIZE`] leaves linked from a root node, so no single
+    /// block grows with the content.
+    pub fn put_unixfs_file(&self, bytes: &[u8]) -> Result<String> {
+        if bytes.len() <= unixfs::CHUNK_SIZE {
+            return Ok(self
+                .store_dag_pb_v0(&unixfs::encode_file(bytes))?
+                .to_string());
+        }
+        let mut links = Vec::new();
+        for chunk in bytes.chunks(unixfs::CHUNK_SIZE) {
+            let leaf_block = unixfs::encode_file(chunk);
+            let leaf = self.store_dag_pb_v0(&leaf_block)?;
+            links.push(unixfs::FileLink {
+                hash: leaf.to_bytes(),
+                tsize: leaf_block.len() as u64,
+                filesize: chunk.len() as u64,
+            });
+        }
+        let root_block = unixfs::encode_file_root(&links, bytes.len() as u64);
+        Ok(self.store_dag_pb_v0(&root_block)?.to_string())
     }
 
     pub fn has_block(&self, cid: &Cid) -> bool {
