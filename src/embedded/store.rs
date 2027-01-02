@@ -197,29 +197,6 @@ impl BlockStore {
         self.block_path(cid.hash()).exists()
     }
 
-    /// Store `bytes` for a known `cid` after verifying that they hash to it.
-    pub fn put_verified_block(&self, cid: &Cid, bytes: &[u8]) -> Result<()> {
-        let digest = Sha256::digest(bytes);
-        let actual_hash = Multihash::<64>::wrap(MULTIHASH_SHA2_256, &digest)
-            .map_err(|e| anyhow!("failed to build multihash: {e}"))?;
-        if cid.hash().code() != MULTIHASH_SHA2_256 || cid.hash() != &actual_hash {
-            let actual = Cid::new_v1(cid.codec(), actual_hash);
-            bail!("block {cid} failed hash verification: content hashes to {actual}");
-        }
-        if bytes.len() as u64 > self.limits.max_store_block_bytes {
-            bail!(
-                "block of {} bytes exceeds the {}-byte store block limit",
-                bytes.len(),
-                self.limits.max_store_block_bytes
-            );
-        }
-        if !self.block_path(cid.hash()).exists() {
-            self.ensure_capacity(bytes.len() as u64)?;
-            self.write_block_file(cid.hash(), bytes)?;
-        }
-        Ok(())
-    }
-
     pub fn get_block(&self, cid: &Cid) -> Result<Vec<u8>> {
         let path = self.block_path(cid.hash());
         match fs::read(&path) {
@@ -423,7 +400,7 @@ impl BlockStore {
     }
 }
 
-pub(super) fn child_cids(codec: u64, bytes: &[u8]) -> Vec<Cid> {
+fn child_cids(codec: u64, bytes: &[u8]) -> Vec<Cid> {
     match codec {
         CODEC_DAG_CBOR => {
             serde_ipld_dagcbor::from_slice::<ipld_core::serde::ExtractLinks<64>>(bytes)

@@ -8,7 +8,6 @@
 //! The function signatures keep the `kubo_url: &str` parameter so call sites
 //! stay identical between backends; in embedded mode the URL is ignored.
 
-use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -22,16 +21,9 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 
 use crate::embedded::{EmbeddedNode, Limits};
-use crate::startup::{get_bool_setting, get_u64_setting};
+use crate::startup::get_u64_setting;
 
 static EMBEDDED: OnceLock<Arc<EmbeddedNode>> = OnceLock::new();
-/// Whether missing blocks and IPNS names may be read from a running Kubo
-/// daemon (the migration read bridge; off when Kubo is not reachable).
-static KUBO_BRIDGE: OnceLock<bool> = OnceLock::new();
-
-fn kubo_bridge_enabled() -> bool {
-    KUBO_BRIDGE.get().copied().unwrap_or(false)
-}
 
 /// The installed embedded node, if the runtime runs in embedded mode.
 pub fn embedded() -> Option<&'static Arc<EmbeddedNode>> {
@@ -78,7 +70,6 @@ pub fn install_backend_from_config(config: &Config) -> Result<()> {
     }
     let dir = embedded_data_dir(config)?;
     let limits = limits_from_config(config);
-    let bridge = get_bool_setting(config, "embedded_kubo_bridge", true);
     let node = Arc::new(
         EmbeddedNode::open_with_limits(&dir, limits)
             .with_context(|| format!("opening embedded content node at {}", dir.display()))?,
@@ -88,10 +79,8 @@ pub fn install_backend_from_config(config: &Config) -> Result<()> {
         dht_server = node.limits().dht_server,
         max_store_bytes = node.limits().max_store_bytes,
         max_store_block_bytes = node.limits().max_store_block_bytes,
-        kubo_read_bridge = bridge,
         "content backend: embedded"
     );
-    let _ = KUBO_BRIDGE.set(bridge);
     install_embedded(node)
 }
 
@@ -149,117 +138,11 @@ pub async fn wait_until_ready(kubo_url: &str, attempts: u32) -> Result<()> {
     publisher.wait_until_ready(attempts).await
 }
 
-fn cid_from_value(value: &str) -> String {
-    let trimmed = value.trim();
-    trimmed
-        .strip_prefix("/ipfs/")
-        .map_or_else(|| trimmed.to_string(), ToString::to_string)
-}
-
-/// Upper bounds for one Kubo read-bridge request. `block/get` is offline
-/// (local blockstore only) and returns immediately; `name/resolve` may do a
-/// DHT lookup inside Kubo, so it gets a longer budget and never runs
-/// unboundedly.
-const BRIDGE_BLOCK_TIMEOUT: Duration = Duration::from_secs(5);
-const BRIDGE_IPNS_TIMEOUT: Duration = Duration::from_secs(10);
-
-async fn bridge_block(kubo_url: &str, cid: &str) -> Result<Option<Vec<u8>>> {
-    if !kubo_bridge_enabled() {
-        return Ok(None);
-    }
-    let Ok(block) =
-        tokio::time::timeout(BRIDGE_BLOCK_TIMEOUT, crate::kubo::block_get(kubo_url, cid)).await
-    else {
-        tracing::debug!(cid, "Kubo read bridge block/get timed out");
-        return Ok(None);
-    };
-    let block = block?;
-    if let Some(bytes) = &block {
-        tracing::debug!(
-            cid,
-            bytes = bytes.len(),
-            "fetched block through the Kubo read bridge"
-        );
-    }
-    Ok(block)
-}
-
-async fn bridge_ipns(kubo_url: &str, ipns_path: &str) -> Result<Option<String>> {
-    if !kubo_bridge_enabled() {
-        return Ok(None);
-    }
-    let Ok(resolved) = tokio::time::timeout(
-        BRIDGE_IPNS_TIMEOUT,
-        crate::kubo::name_resolve(kubo_url, ipns_path),
-    )
-    .await
-    else {
-        tracing::debug!(ipns = ipns_path, "Kubo read bridge name/resolve timed out");
-        return Ok(None);
-    };
-    let resolved = resolved?;
-    if let Some(path) = &resolved {
-        tracing::debug!(
-            ipns = ipns_path,
-            %path,
-            "resolved IPNS through the Kubo read bridge"
-        );
-    }
-    Ok(resolved)
-}
-
-/// Ensure `cid` and every block reachable from it are in the local embedded
-/// store, lazily importing missing blocks from the Kubo read bridge.
-async fn ensure_block(kubo_url: &str, node: &EmbeddedNode, cid: &str) -> Result<()> {
-    let mut queue = vec![cid.to_string()];
-    let mut seen = HashSet::new();
-    while let Some(current) = queue.pop() {
-        if !seen.insert(current.clone()) {
-            continue;
-        }
-        if let Some(children) = node.children(&current)? {
-            queue.extend(children);
-            continue;
-        }
-        let Some(bytes) = bridge_block(kubo_url, &current).await? else {
-            if kubo_bridge_enabled() {
-                bail!(
-                    "block {current} is not in the local block store and the Kubo read bridge at {kubo_url} has no copy"
-                );
-            }
-            bail!("block {current} is not in the local block store (Kubo read bridge disabled)");
-        };
-        node.put_verified_block(&current, &bytes)?;
-        if let Some(children) = node.children(&current)? {
-            queue.extend(children);
-        }
-    }
-    Ok(())
-}
-
-async fn resolve_path_embedded(kubo_url: &str, node: &EmbeddedNode, path: &str) -> Result<String> {
-    match node.resolve_path(path) {
-        Ok(cid) => Ok(cid),
-        Err(error) => {
-            if path.starts_with("/ipns/") {
-                if let Some(resolved) = bridge_ipns(kubo_url, path).await? {
-                    return Ok(cid_from_value(&resolved));
-                }
-            }
-            Err(error)
-        }
-    }
-}
-
-/// Resolve an IPNS name to its value path, locally or through the Kubo read
-/// bridge. Used for the runtime's own IPNS root lookup.
+/// Resolve an IPNS name to its value path. In embedded mode this reads the
+/// node's own local records only; the Kubo backend uses `name/resolve`.
 pub async fn resolve_ipns_value(kubo_url: &str, name: &str) -> Result<Option<String>> {
     if let Some(node) = embedded() {
-        return match node.resolve_ipns(name) {
-            Ok(Some(value)) => Ok(Some(value)),
-            Ok(None) => bridge_ipns(kubo_url, &format!("/ipns/{name}")).await,
-            Err(error) => Err(error),
-        };
+        return node.resolve_ipns(name);
     }
     crate::kubo::name_resolve(kubo_url, &format!("/ipns/{name}")).await
 }
@@ -273,27 +156,21 @@ pub async fn dag_put<T: Serialize + Sync>(kubo_url: &str, value: &T) -> Result<S
 
 pub async fn dag_get<T: DeserializeOwned>(kubo_url: &str, cid: &str) -> Result<T> {
     match embedded() {
-        Some(node) => {
-            ensure_block(kubo_url, node, cid).await?;
-            node.dag_get(cid)
-        }
+        Some(node) => node.dag_get(cid),
         None => crate::kubo::dag_get(kubo_url, cid).await,
     }
 }
 
 pub async fn dag_resolve(kubo_url: &str, path: &str) -> Result<String> {
     match embedded() {
-        Some(node) => resolve_path_embedded(kubo_url, node, path).await,
+        Some(node) => node.resolve_path(path),
         None => crate::kubo::dag_resolve(kubo_url, path).await,
     }
 }
 
 pub async fn cat_bytes(kubo_url: &str, cid: &str) -> Result<Vec<u8>> {
     match embedded() {
-        Some(node) => {
-            ensure_block(kubo_url, node, cid).await?;
-            node.cat_bytes(cid)
-        }
+        Some(node) => node.cat_bytes(cid),
         None => crate::kubo::cat_bytes(kubo_url, cid).await,
     }
 }
@@ -324,12 +201,9 @@ pub async fn ipfs_add_bytes_unpinned(kubo_url: &str, data: Vec<u8>) -> Result<St
 /// readable content.
 pub async fn cat_ipfs_path(kubo_url: &str, ipfs_path: &str) -> Result<Option<Vec<u8>>> {
     if let Some(node) = embedded() {
-        let Ok(cid) = resolve_path_embedded(kubo_url, node, ipfs_path).await else {
+        let Ok(cid) = node.resolve_path(ipfs_path) else {
             return Ok(None);
         };
-        if ensure_block(kubo_url, node, &cid).await.is_err() {
-            return Ok(None);
-        }
         return Ok(node.cat_bytes(&cid).ok());
     }
     let base = kubo_url.trim_end_matches('/');
@@ -352,9 +226,6 @@ pub async fn block_get_ipld_path(kubo_url: &str, ipfs_path: &str) -> Result<Opti
         return Ok(None);
     };
     if let Some(node) = embedded() {
-        if ensure_block(kubo_url, node, &cid).await.is_err() {
-            return Ok(None);
-        }
         return node.block_bytes(&cid);
     }
     crate::kubo::block_get(kubo_url, &cid).await
@@ -392,28 +263,15 @@ pub struct DidResolver {
 }
 
 enum ResolverInner {
-    Embedded {
-        node: Arc<EmbeddedNode>,
-        kubo_url: String,
-    },
+    Embedded(Arc<EmbeddedNode>),
     Kubo(ma_core::KuboDidResolver),
 }
 
 impl DidResolver {
     pub fn new(kubo_url: impl Into<String>, timeout: Duration) -> Self {
-        let kubo_url = kubo_url.into();
-        let kubo_url_for_kubo = kubo_url.clone();
         let inner = embedded().map_or_else(
-            || {
-                ResolverInner::Kubo(ma_core::KuboDidResolver::with_timeout(
-                    kubo_url_for_kubo,
-                    timeout,
-                ))
-            },
-            |node| ResolverInner::Embedded {
-                node: Arc::clone(node),
-                kubo_url,
-            },
+            || ResolverInner::Kubo(ma_core::KuboDidResolver::with_timeout(kubo_url, timeout)),
+            |node| ResolverInner::Embedded(Arc::clone(node)),
         );
         Self { inner }
     }
@@ -426,34 +284,22 @@ fn embedded_resolve_error(did_key: String, error: &anyhow::Error) -> ma_core::Er
     }
 }
 
-async fn resolve_did_embedded(
-    node: &EmbeddedNode,
-    kubo_url: &str,
-    did: &str,
-) -> ma_core::Result<Document> {
+fn resolve_did_embedded(node: &EmbeddedNode, did: &str) -> ma_core::Result<Document> {
     let parsed = Did::try_from(did).map_err(ma_core::Error::Validation)?;
     let did_key = parsed.base_id();
-    let ipns_path = format!("/ipns/{}", parsed.ipns);
-    let value = match node.resolve_ipns(&parsed.ipns) {
-        Ok(Some(value)) => Some(value),
-        Ok(None) => bridge_ipns(kubo_url, &ipns_path)
-            .await
-            .map_err(|error| embedded_resolve_error(did_key.clone(), &error))?,
-        Err(error) => return Err(embedded_resolve_error(did_key.clone(), &error)),
-    };
+    let value = node
+        .resolve_ipns(&parsed.ipns)
+        .map_err(|error| embedded_resolve_error(did_key.clone(), &error))?;
     let Some(value) = value else {
         return Err(embedded_resolve_error(
             did_key,
-            &anyhow!(
-                "IPNS name {} has no local record and did not resolve via the Kubo read bridge",
-                parsed.ipns
-            ),
+            &anyhow!("IPNS name {} has no local record", parsed.ipns),
         ));
     };
-    let cid = cid_from_value(&value);
-    ensure_block(kubo_url, node, &cid)
-        .await
-        .map_err(|error| embedded_resolve_error(did_key.clone(), &error))?;
+    let trimmed = value.trim();
+    let cid = trimmed
+        .strip_prefix("/ipfs/")
+        .map_or_else(|| trimmed.to_string(), ToString::to_string);
     let document: Document = node
         .dag_get_cbor(&cid)
         .map_err(|error| embedded_resolve_error(did_key.clone(), &error))?;
@@ -482,9 +328,7 @@ async fn resolve_did_embedded(
 impl DidDocumentResolver for DidResolver {
     async fn resolve(&self, did: &str) -> ma_core::Result<Document> {
         match &self.inner {
-            ResolverInner::Embedded { node, kubo_url } => {
-                resolve_did_embedded(node, kubo_url, did).await
-            }
+            ResolverInner::Embedded(node) => resolve_did_embedded(node, did),
             ResolverInner::Kubo(kubo) => kubo.resolve(did).await,
         }
     }
@@ -498,7 +342,7 @@ impl DidDocumentResolver for DidResolver {
     fn cache_ttls(&self) -> Option<(Duration, Duration)> {
         match &self.inner {
             ResolverInner::Kubo(kubo) => kubo.cache_ttls(),
-            ResolverInner::Embedded { .. } => None,
+            ResolverInner::Embedded(_) => None,
         }
     }
 }
@@ -507,19 +351,19 @@ impl DidDocumentResolver for DidResolver {
 impl IpnsPathResolver for DidResolver {
     async fn resolve_ipns_path(&self, path: &str) -> ma_core::Result<String> {
         match &self.inner {
-            ResolverInner::Embedded { node, kubo_url } => {
+            ResolverInner::Embedded(node) => {
                 if !path.starts_with("/ipns/") || path.len() <= "/ipns/".len() {
                     return Err(ma_core::Error::IpnsResolution {
                         path: path.to_string(),
                         detail: "expected a non-empty /ipns/<name> path".to_string(),
                     });
                 }
-                let cid = resolve_path_embedded(kubo_url, node, path)
-                    .await
-                    .map_err(|error| ma_core::Error::IpnsResolution {
-                        path: path.to_string(),
-                        detail: format!("{error:#}"),
-                    })?;
+                let cid =
+                    node.resolve_path(path)
+                        .map_err(|error| ma_core::Error::IpnsResolution {
+                            path: path.to_string(),
+                            detail: format!("{error:#}"),
+                        })?;
                 Ok(format!("/ipfs/{cid}"))
             }
             ResolverInner::Kubo(kubo) => kubo.resolve_ipns_path(path).await,
