@@ -172,7 +172,7 @@ struct RemotePinListEntry {
 /// services, and the runtime needs the whole picture anyway (managed name,
 /// in-flight name, undated names from earlier builds), so the caller filters
 /// locally.
-pub(crate) async fn list_remote_pins(kubo_url: &str, service: &str) -> Result<Vec<RemotePin>> {
+pub async fn list_remote_pins(kubo_url: &str, service: &str) -> Result<Vec<RemotePin>> {
     let _permit = acquire_request_permit("pin/remote/ls").await?;
     let base = kubo_url.trim_end_matches('/');
     let url = format!("{base}/api/v0/pin/remote/ls");
@@ -219,11 +219,7 @@ pub(crate) async fn list_remote_pins(kubo_url: &str, service: &str) -> Result<Ve
 /// Both `cid` and `name` are sent: Kubo removes every record matching the
 /// supplied filters, so omitting `name` would also delete a sibling pin (root,
 /// DID, owner document) that happens to hold the same CID.
-pub(crate) async fn remove_remote_pin(
-    kubo_url: &str,
-    service: &str,
-    pin: &RemotePin,
-) -> Result<()> {
+pub async fn remove_remote_pin(kubo_url: &str, service: &str, pin: &RemotePin) -> Result<()> {
     let _permit = acquire_request_permit("pin/remote/rm").await?;
     let base = kubo_url.trim_end_matches('/');
     let url = format!("{base}/api/v0/pin/remote/rm");
@@ -253,12 +249,7 @@ pub(crate) async fn remove_remote_pin(
 /// This deliberately does not use `background=true`: the reconcile removes the
 /// previous record afterwards, so the fresh record must exist before that
 /// happens.
-pub(crate) async fn add_remote_pin(
-    kubo_url: &str,
-    service: &str,
-    name: &str,
-    cid: &str,
-) -> Result<()> {
+pub async fn add_remote_pin(kubo_url: &str, service: &str, name: &str, cid: &str) -> Result<()> {
     let _permit = acquire_request_permit("pin/remote/add").await?;
     let base = kubo_url.trim_end_matches('/');
     let url = format!("{base}/api/v0/pin/remote/add");

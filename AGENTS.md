@@ -58,8 +58,10 @@ A minimal status HTTP server runs on `127.0.0.1:5003` (configurable).
   `http://127.0.0.1:5001`). Remote pinning works in both modes
   (`src/pinning.rs`): the `kubo` backend delegates to a service registered in
   Kubo by name, while the `embedded` backend speaks the IPFS Pinning Service
-  API (PSA) directly using `pin_remote_api_url` and `pin_remote_api_secret`
-  from `config.extra`. Both share one inline, name-scoped reconcile policy
+  API (PSA) directly using the service definition in the shared `pin.yaml`
+  (`$XDG_CONFIG_HOME/ma/pin.yaml`, overridable with `pin_remote_file`), which
+  holds every remote pinning setting; only `pin_remote_file` stays in `ma.yaml`.
+  Both share one inline, name-scoped reconcile policy
   (dated managed name, `<name>~new` in-flight cleanup, confirm before removing
   stale records). There is no HTTP gateway in the runtime or in ma-core;
   `src/kubo.rs` is thin glue over Kubo RPC for the raw DAG block operations
@@ -301,6 +303,7 @@ follow XDG paths via ma-core:
 | Config | `$XDG_CONFIG_HOME/ma/ma.yaml` |
 | Secret bundle | `$XDG_CONFIG_HOME/ma/ma.bin` |
 | ACL | `$XDG_CONFIG_HOME/ma/ma.acl` (optional) |
+| Pin config | `$XDG_CONFIG_HOME/ma/pin.yaml` (optional, shared; `pin_remote_file` overrides) |
 | Log | `$XDG_DATA_HOME/ma/ma.log` |
 
 `secret_bundle_passphrase` must be set (env `MA_SECRET_BUNDLE_PASSPHRASE`, or in the YAML config).
@@ -320,8 +323,14 @@ These live in `config.extra` (plain YAML keys in `ma.yaml`):
 | `embedded_dht_mode` | string | `client` | `client` or `server` |
 | `embedded_bootstrap_peers` | list of multiaddrs | none | Extra peers to dial and use for DHT bootstrapping, added to the public `bootstrap.libp2p.io` peers; `[]` adds none (the public peers remain) |
 | `embedded_swarm_port` | u16 | `0` (dial-only) | TCP port to listen on for IPFS peers, e.g. `4011` (avoid Kubo's `4001`) |
-| `pin_remote_api_url` | string | none | Pinning Service API endpoint for remote pinning when the embedded backend is active (e.g. `https://api.pinata.cloud/psa`) |
-| `pin_remote_api_secret` | string | none | Bearer token for `pin_remote_api_url`; never exposed via CRUD |
+| `pin_remote_file` | string | `$XDG_CONFIG_HOME/ma/pin.yaml` | Pointer to the shared remote pinning config file; relative paths resolve against the directory holding `ma.yaml` |
+
+All remote pinning settings (`pin_remote`, `service`, `api_url`, `api_secret`,
+`pin_remote_name`, `pin_overwrite`) live in the shared `pin.yaml`, not in
+`ma.yaml`; `pin_remote_file` is the only pin key in `ma.yaml`. The file is
+read-only input: the runtime never writes it. The ma-core
+`pin_remote*`/`pin_overwrite` fields in `ma.yaml` are ignored. See
+[Remote pinning](REFERENCE.md#remote-pinning). Keep that file mode `0600`.
 
 ### Config key categories
 
@@ -734,6 +743,9 @@ typically from a plugin's `init()` when `lifecycle == "new"` or always on init.
   issuer is always the calling entity's own DID-URL. A guest cannot name a
   different issuer, and the key never leaves the host. `ma_verify` trusts only
   an issuer whose resolved DID document is valid and proof-verified.
+- Remote pinning credentials live in the shared `pin.yaml`, never in `ma.yaml`
+  or `config.extra`, so one bearer token serves every runtime instance on the
+  machine without appearing in the CRUD config surface.
 - All files written by ma-core (config, bundle) use mode `0600`.
 - The `iroh_secret_key` is only for the iroh QUIC transport layer; it is
   distinct from `ipns_secret_key` which roots the `did:ma` identity.

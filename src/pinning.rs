@@ -4,16 +4,18 @@
 //! (`pin/remote/*`). The `embedded` backend has no Kubo to hold that
 //! registration, so it talks to the service itself using the IPFS Pinning
 //! Service API (PSA): `GET /pins`, `POST /pins` and `DELETE /pins/{requestid}`
-//! with a bearer token (https://ipfs.github.io/pinning-services-api-spec/).
+//! with a bearer token (<https://ipfs.github.io/pinning-services-api-spec/>).
 //!
 //! Both transports share the reconcile policy below: keep exactly one managed
 //! pin per dated name, sweep stale records belonging to that managed name only
 //! after the fresh CID is confirmed on the service, and never touch sibling
 //! managed pins or earlier days' backups.
 
+use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
+use noyalib::compat::serde_yaml;
 use serde::Deserialize;
 
 /// One remote-pin record as reported by the pinning backend.
@@ -24,6 +26,69 @@ pub struct RemotePin {
     /// Opaque removal handle (the PSA `requestid`). Kubo removes by cid + name
     /// filters instead and leaves this `None`.
     pub request_id: Option<String>,
+}
+
+/// The shared remote pinning configuration, read from `pin.yaml`.
+///
+/// The file is shared by every runtime on a machine, so every remote pinning
+/// setting lives here instead of in the per-instance `ma.yaml`; only the
+/// optional `pin_remote_file` path stays in `ma.yaml`. The `embedded` backend
+/// needs `api_url` and `api_secret`; the `kubo` backend needs `service`, the
+/// name of a service registered in Kubo. `pin_remote` enables remote pinning
+/// (default `false`) and `pin_overwrite` defaults to `true`. When
+/// `pin_remote_name` is unset the managed pin names derive from the runtime
+/// slug, so several instances can share one service file.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct PinSettings {
+    #[serde(default)]
+    pub pin_remote: Option<bool>,
+    #[serde(default)]
+    pub service: Option<String>,
+    #[serde(default)]
+    pub api_url: Option<String>,
+    #[serde(default)]
+    pub api_secret: Option<String>,
+    #[serde(default)]
+    pub pin_remote_name: Option<String>,
+    #[serde(default)]
+    pub pin_overwrite: Option<bool>,
+}
+
+fn trimmed_opt(value: Option<String>) -> Option<String> {
+    value
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+impl PinSettings {
+    /// Read and parse `path`. Returns `Ok(None)` when the file does not exist.
+    pub fn load(path: &Path) -> Result<Option<Self>> {
+        let raw = match std::fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err).with_context(|| format!("reading {}", path.display())),
+        };
+        let raw: Self =
+            serde_yaml::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?;
+        Ok(Some(Self {
+            service: trimmed_opt(raw.service),
+            api_url: trimmed_opt(raw.api_url),
+            api_secret: trimmed_opt(raw.api_secret),
+            pin_remote_name: trimmed_opt(raw.pin_remote_name),
+            ..raw
+        }))
+    }
+
+    /// Whether remote pinning is enabled (`pin_remote`, default `false`).
+    pub fn is_enabled(&self) -> bool {
+        self.pin_remote.unwrap_or(false)
+    }
+
+    /// Whether stale records under the managed name are removed (`pin_overwrite`,
+    /// default `true`).
+    pub fn overwrite(&self) -> bool {
+        self.pin_overwrite.unwrap_or(true)
+    }
 }
 
 /// The pinning service a remote pin is mirrored to.
@@ -216,7 +281,7 @@ const PSA_MAX_PAGES: usize = 100;
 
 #[derive(Deserialize)]
 struct PsaPinResults {
-    count: u32,
+    count: usize,
     results: Vec<PsaPinStatus>,
 }
 
@@ -286,7 +351,7 @@ async fn psa_list(api_url: &str, token: &str) -> Result<Vec<RemotePin>> {
         }
         let page: PsaPinResults = serde_json::from_str(&body)
             .map_err(|error| anyhow!("failed parsing GET /pins response: {error} body={body}"))?;
-        let page_len = page.results.len() as u32;
+        let page_len = page.results.len();
         let oldest_created = page.results.last().map(|entry| entry.created.clone());
         pins.extend(page.results.into_iter().map(|entry| RemotePin {
             name: entry.pin.name.unwrap_or_default(),
@@ -363,9 +428,22 @@ async fn psa_remove(api_url: &str, token: &str, pin: &RemotePin) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{replace_named_remote_pin, RemotePinService};
+    use super::{replace_named_remote_pin, PinSettings, RemotePinService};
     use crate::testkubo::MockKubo;
     use crate::testpinning::MockPinningService;
+    use noyalib::compat::serde_yaml;
+
+    #[test]
+    fn example_pin_service_file_parses() {
+        let raw = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/pin.example.yaml"))
+            .unwrap();
+        let file: PinSettings = serde_yaml::from_str(&raw).expect("pin.example.yaml must parse");
+        assert!(file.is_enabled());
+        assert_eq!(file.service.as_deref(), Some("pinata"));
+        assert!(file.api_url.is_some());
+        assert!(file.api_secret.is_some());
+        assert!(file.overwrite());
+    }
 
     fn kubo_service(kubo: &MockKubo, service: &str) -> RemotePinService {
         RemotePinService::Kubo {

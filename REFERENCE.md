@@ -1016,11 +1016,10 @@ over the n0 relays. A relay that answers but rate-limits the endpoint is not
 treated as failed: iroh logs the throttling notice and keeps using that relay
 until it stops working.
 
-Remote pinning is startup-only as well: `pin_remote`, `pin_remote_service`,
-`pin_remote_name`, `pin_overwrite`, and — for the `embedded` backend —
-`pin_remote_api_url` and `pin_remote_api_secret`. See
-[Remote pinning](#remote-pinning) for their semantics and which backend uses
-which key.
+Remote pinning is startup-only as well, and all of its settings live in the
+shared `pin.yaml` (default `$XDG_CONFIG_HOME/ma/pin.yaml`); only
+`pin_remote_file` in `ma.yaml` selects a different file. See
+[Remote pinning](#remote-pinning).
 
 ### Manifest config keys
 
@@ -1052,7 +1051,9 @@ root uses `ma-runtime-<slug>-runtime-<hash>`.
 ## Remote pinning
 
 Optional replication of runtime-owned CIDs to a remote pinning service, off by
-default (`pin_remote: false`). A failed mirror never fails the publish that
+default (`pin_remote: false`). Every remote pinning setting lives in the shared
+`pin.yaml`; `pin_remote_file` in `ma.yaml` is only an optional pointer to a
+different file. A failed mirror never fails the publish that
 triggered it: failures are logged as warnings and retried on the next
 publication.
 
@@ -1060,8 +1061,8 @@ publication.
 
 | `ipfs_backend` | Service | Configuration |
 |----------------|---------|---------------|
-| `kubo` | A pinning service registered in Kubo | `pin_remote_service` names the Kubo-registered service; Kubo holds the API endpoint and key. |
-| `embedded` | The IPFS Pinning Service API (PSA, <https://ipfs.github.io/pinning-services-api-spec/>), called directly by the runtime | `pin_remote_api_url` and `pin_remote_api_secret` in `config.extra`. |
+| `kubo` | A pinning service registered in Kubo | `service` names the Kubo-registered service; Kubo holds the API endpoint and key. |
+| `embedded` | The IPFS Pinning Service API (PSA, <https://ipfs.github.io/pinning-services-api-spec/>), called directly by the runtime | `api_url` and `api_secret`. |
 
 The shared implementation is `src/pinning.rs`; one reconcile policy runs over
 either transport. The PSA endpoints are `GET /pins` (paged with `before`),
@@ -1069,28 +1070,56 @@ either transport. The PSA endpoints are `GET /pins` (paged with `before`),
 `Authorization: Bearer <token>`. Listing requests every status (`queued`,
 `pinning`, `pinned`, `failed`), because the spec returns only `pinned` when no
 status filter is given. The Docker entrypoint variables
-`MA_PIN_REMOTE_API_URL` and `MA_PIN_REMOTE_API_SECRET` only register the
-service with Kubo for the `kubo` backend; the `embedded` backend reads the two
-`config.extra` keys instead.
+`MA_PIN_REMOTE_API_URL` and `MA_PIN_REMOTE_API_SECRET` only register the service
+with Kubo for the `kubo` backend. The runtime never writes `pin.yaml`; it is
+read-only input, mounted read-only in Docker.
 
-### Configuration keys
+### Configuration file (`pin.yaml`)
 
-All six keys are startup-only YAML settings. None is in the CRUD config
-surface, so `pin_remote_api_secret` can be neither read nor overwritten via
-`/config/<key>`.
+The pinning configuration is shared by every runtime instance on the machine
+and lives outside `ma.yaml` so the bearer token is stored once and never enters
+the CRUD config surface or the per-instance config. The default path is
+`$XDG_CONFIG_HOME/ma/pin.yaml` (then `$HOME/.config/ma/pin.yaml`). Set
+`pin_remote_file` in `ma.yaml` to point one instance at another file; a relative
+path resolves against the directory holding that `ma.yaml`. An absent default
+file means remote pinning is unconfigured, while an explicitly configured
+`pin_remote_file` must exist. The file is read-only input: the runtime never
+writes it. Keep the file mode `0600`. See `pin.example.yaml`
+for the shape.
+
+```yaml
+pin_remote: true                         # enable remote pinning
+service: pinata                          # Kubo-registered service name / label
+api_url: https://api.pinata.cloud/psa    # embedded backend endpoint
+api_secret: ...                          # embedded backend bearer token
+# pin_remote_name: my-pins               # optional base for managed pin names
+# pin_overwrite: true                    # default true
+```
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `pin_remote` | bool | `false` | Enable remote pinning. |
-| `pin_remote_service` | string | — | Kubo-registered pinning service name. Required with `pin_remote: true` on the `kubo` backend; ignored by the `embedded` backend. |
-| `pin_remote_name` | string | `ma-runtime-<slug>-root` | Base for the managed pin names; the UTC date suffix (`-YYYY-MM-DD`) is always appended. |
+| `service` | string | — | Kubo-registered pinning service name; required with `pin_remote: true` on the `kubo` backend and ignored by the `embedded` backend. |
+| `api_url` | string | — | Pinning Service API endpoint for the `embedded` backend, e.g. `https://api.pinata.cloud/psa`. |
+| `api_secret` | string | — | Bearer token for `api_url` (`embedded` backend only). |
+| `pin_remote_name` | string | `ma-runtime-<slug>-root` | Base for the managed pin names; the UTC date suffix (`-YYYY-MM-DD`) is always appended. Omit it so several instances share one file without colliding. |
 | `pin_overwrite` | bool | `true` | Remove older records belonging to the same managed name once the fresh pin is confirmed. |
-| `pin_remote_api_url` | string | — | Pinning Service API endpoint for the `embedded` backend, e.g. `https://api.pinata.cloud/psa`. |
-| `pin_remote_api_secret` | string | — | Bearer token for `pin_remote_api_url` (`embedded` backend only). |
 
-If `pin_remote: true` is set without the required key for the active backend
-(`pin_remote_service` for `kubo`, `pin_remote_api_url` plus
-`pin_remote_api_secret` for `embedded`), the runtime logs
+### `ma.yaml` key
+
+Only one pin key stays in `ma.yaml`, and it is startup-only and outside the
+CRUD config surface:
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `pin_remote_file` | path | `$XDG_CONFIG_HOME/ma/pin.yaml` | Shared pinning config file; relative paths resolve against the directory holding `ma.yaml`. |
+
+The ma-core `pin_remote`, `pin_remote_service`, `pin_remote_name` and
+`pin_overwrite` fields in `ma.yaml` (and their CLI/env forms) are ignored.
+
+If `pin.yaml` has `pin_remote: true` without the required setting for the active
+backend (`service` for `kubo`, `api_url` plus `api_secret` for `embedded`), or an
+explicit `pin_remote_file` is missing or unreadable, the runtime logs
 `bootstrap-remote-root-pin-misconfigured` and skips remote pinning.
 
 ### What is remote-pinned

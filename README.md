@@ -251,48 +251,65 @@ Stop it normally after the initial publish, then start later runs with plain
 `docker compose up`. The persistent Docker identity resolves its runtime head
 from IPNS; do not leave `MA_ROOT_CID` set after seeding.
 
-To mirror runtime heads to a remote pinning service, provide the following
-environment variables when starting Compose:
+To mirror runtime heads to a remote pinning service, register it with Kubo via
+the following environment variables when starting Compose:
 
 ```sh
 MA_PIN_REMOTE=true \
 MA_PIN_REMOTE_SERVICE=pinata \
-MA_PIN_REMOTE_NAME=ma-runtime-docker \
-MA_PIN_OVERWRITE=true \
 MA_PIN_REMOTE_API_URL=https://api.pinata.cloud/psa \
 MA_PIN_REMOTE_API_SECRET=... \
 docker compose up
 ```
 
-`MA_PIN_REMOTE=true` enables remote replication. `MA_PIN_REMOTE_SERVICE` is
-the Kubo service name, `MA_PIN_REMOTE_NAME` is the optional label on the remote
-pin, `MA_PIN_REMOTE_API_URL` is the service API endpoint, and
-`MA_PIN_REMOTE_API_SECRET` is its API key. `MA_PIN_OVERWRITE` defaults to
-`true`: publication reconciles the managed pin by listing the service once,
-adding the fresh pin only when the managed name does not already hold that CID,
-and then removing every other record that belongs to the same managed name
-(the old CID under the managed name and ma-core's `<name>~new` form). Nothing is
-removed until the fresh pin is confirmed on the service; if the service accepts
-the add but has not listed it yet, the existing pin is kept and cleanup is
-retried on the next publication. Removal is always scoped to the record's own
-name, so a sibling pin that happens to hold the same CID is never deleted.
-Because the reconcile is inline rather than a detached best-effort job, a
-runtime restart cannot strand one extra pin per start. The `ma` container
-registers the named service with Kubo if it is absent. Existing services are
-preserved.
+`MA_PIN_REMOTE=true` enables the entrypoint's Kubo registration.
+`MA_PIN_REMOTE_SERVICE` is the Kubo service name, `MA_PIN_REMOTE_API_URL` is the
+service API endpoint, and `MA_PIN_REMOTE_API_SECRET` is its API key. The `ma`
+container registers the named service with Kubo if it is absent. Existing
+services are preserved. `pin_overwrite` defaults to `true`: publication
+reconciles the managed pin by listing the service once, adding the fresh pin
+only when the managed name does not already hold that CID, and then removing
+every other record that belongs to the same managed name (the old CID under the
+managed name and ma-core's `<name>~new` form). Nothing is removed until the
+fresh pin is confirmed on the service; if the service accepts the add but has
+not listed it yet, the existing pin is kept and cleanup is retried on the next
+publication. Removal is always scoped to the record's own name, so a sibling
+pin that happens to hold the same CID is never deleted. Because the reconcile
+is inline rather than a detached best-effort job, a runtime restart cannot
+strand one extra pin per start.
+
+The runtime itself reads its pinning settings from the shared pin config file
+(`$XDG_CONFIG_HOME/ma/pin.yaml`) and never writes it. Mount it read-only into
+the container, e.g.
+`- ./pin.yaml:/home/ma/.config/ma/pin.yaml:ro`. For this `kubo` flow it only
+needs `pin_remote: true` and a `service` matching `MA_PIN_REMOTE_SERVICE`:
+
+```yaml
+pin_remote: true
+service: pinata
+# pin_remote_name: ma-runtime-docker
+# pin_overwrite: true
+```
 
 That flow targets the `kubo` content backend (the Compose default). With
 `ipfs_backend: embedded` there is no Kubo to hold the service registration, so
 the runtime talks to the IPFS Pinning Service API directly (`src/pinning.rs`).
-Put the endpoint and token in the runtime config instead of the environment:
+Put the full pinning settings in the same read-only pin config file
+(`$XDG_CONFIG_HOME/ma/pin.yaml`, overridable per instance with
+`pin_remote_file:` in `ma.yaml`; see [pin.example.yaml](pin.example.yaml)):
 
 ```yaml
 pin_remote: true
-pin_remote_api_url: https://api.pinata.cloud/psa
-pin_remote_api_secret: ...
+service: pinata
+api_url: https://api.pinata.cloud/psa
+api_secret: ...
+# pin_remote_name: my-pins
+# pin_overwrite: true
 ```
 
-`pin_remote_name` and `pin_overwrite` keep their meaning. The embedded node
+Keep that file mode `0600`. `pin_remote_file` is the only pin key in `ma.yaml`.
+When `pin_remote_name` is omitted, the managed pin names derive from the
+runtime slug, so several instances can share one file. The embedded node
 serves only locally pinned content over Bitswap, so the pinning service must
 be able to dial it: set `embedded_swarm_port` to a reachable port (not `0`),
 otherwise the service can accept the pin but never fetch the blocks. See
@@ -312,10 +329,10 @@ alone as backups:
 
 The root pin follows the current runtime head, and the DID-document pin is kept
 separate so republishing it never evicts the root pin. With
-`MA_PIN_REMOTE_NAME=my-pins`, those two names become `my-pins-YYYY-MM-DD` and
-`my-pins-did-YYYY-MM-DD`; the owner DID-document pin keeps its digest-derived
-name plus the date. Undated names written by earlier builds are removed by the
-first reconcile of the corresponding dated name.
+`pin_remote_name: my-pins` in `pin.yaml`, those two names become
+`my-pins-YYYY-MM-DD` and `my-pins-did-YYYY-MM-DD`; the owner DID-document pin
+keeps its digest-derived name plus the date. Undated names written by earlier
+builds are removed by the first reconcile of the corresponding dated name.
 
 ### First run
 

@@ -21,12 +21,11 @@ services:
     command: ["--slug", "docker", "--kubo-rpc-url", "http://kubo:5001", "--status-bind", "0.0.0.0:5003"]
     environment:
       - MA_ROOT_CID
-      # Set MA_PIN_REMOTE=true and the service credentials to enable replication.
-      # The entrypoint registers the service with Kubo when it is absent.
+      # Set MA_PIN_REMOTE=true and the service credentials to register a remote
+      # pinning service with Kubo. The runtime reads its pinning settings from a
+      # read-only pin.yaml (mount it into the config volume).
       - MA_PIN_REMOTE
       - MA_PIN_REMOTE_SERVICE
-      - MA_PIN_REMOTE_NAME
-      - MA_PIN_OVERWRITE
       - MA_PIN_REMOTE_API_URL
       - MA_PIN_REMOTE_API_SECRET
     depends_on:
@@ -36,6 +35,8 @@ services:
       - "5003:5003"
     volumes:
       - ma-config:/home/ma/.config/ma
+      # Provide the shared pin config read-only to enable remote pinning, e.g.:
+      # - ./pin.yaml:/home/ma/.config/ma/pin.yaml:ro
 
 volumes:
   kubo-data:

@@ -9,6 +9,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -92,102 +93,142 @@ impl RemotePinTarget {
     }
 }
 
-fn extra_string(config: &ma_core::Config, key: &str) -> Option<String> {
-    config
+/// Path of the shared remote-pin service file.
+///
+/// `pin_remote_file` in `ma.yaml` wins; a relative path is resolved against the
+/// directory holding that config file. Otherwise the default
+/// `$XDG_CONFIG_HOME/ma/pin.yaml` (then `$HOME/.config/ma/pin.yaml`) is used.
+fn pin_service_file_path(config: &ma_core::Config) -> Option<PathBuf> {
+    let configured = config
         .extra
-        .get(key)
+        .get("pin_remote_file")
         .and_then(serde_yaml::Value::as_str)
         .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(ToString::to_string)
-}
-
-/// The service remote pins are mirrored to, or `None` when remote pinning is
-/// disabled or misconfigured.
-///
-/// The `kubo` backend uses a service registered in Kubo and needs only
-/// `pin_remote_service`. The `embedded` backend talks to the Pinning Service
-/// API itself and needs `pin_remote_api_url` plus `pin_remote_api_secret` in
-/// config.yaml.
-fn remote_pin_service(
-    config: &ma_core::Config,
-    embedded: bool,
-) -> Option<crate::pinning::RemotePinService> {
-    if !config.pin_remote {
-        return None;
-    }
-    if embedded {
-        let api_url = extra_string(config, "pin_remote_api_url");
-        let token = extra_string(config, "pin_remote_api_secret");
-        return match (api_url, token) {
-            (Some(api_url), Some(token)) => {
-                Some(crate::pinning::RemotePinService::PinningApi { api_url, token })
-            }
-            _ => {
-                tracing::warn!(
-                    "{}",
-                    crate::i18n::t("bootstrap-remote-root-pin-misconfigured")
-                );
-                None
-            }
-        };
-    }
-    match config
-        .pin_remote_service
-        .as_deref()
-        .map(str::trim)
-        .filter(|service| !service.is_empty())
-    {
-        Some(service) => Some(crate::pinning::RemotePinService::Kubo {
-            kubo_url: config.kubo_rpc_url.clone(),
-            service: service.to_string(),
-        }),
-        None => {
-            tracing::warn!(
-                "{}",
-                crate::i18n::t("bootstrap-remote-root-pin-misconfigured")
-            );
-            None
+        .filter(|value| !value.is_empty());
+    if let Some(configured) = configured {
+        let path = PathBuf::from(configured);
+        if path.is_absolute() {
+            return Some(path);
         }
+        return Some(
+            config
+                .config_path
+                .as_deref()
+                .and_then(Path::parent)
+                .map_or_else(|| path.clone(), |dir| dir.join(&path)),
+        );
     }
-}
-
-fn remote_pin_target_with_name(
-    config: &ma_core::Config,
-    name: String,
-    embedded: bool,
-) -> Option<RemotePinTarget> {
-    let service = remote_pin_service(config, embedded)?;
-    Some(RemotePinTarget {
-        name,
-        overwrite: config.pin_overwrite,
-        service,
+    if let Some(config_home) = std::env::var_os("XDG_CONFIG_HOME") {
+        return Some(PathBuf::from(config_home).join("ma").join("pin.yaml"));
+    }
+    std::env::var_os("HOME").map(|home| {
+        PathBuf::from(home)
+            .join(".config")
+            .join("ma")
+            .join("pin.yaml")
     })
 }
 
-fn configured_pin_name(config: &ma_core::Config) -> Option<String> {
-    config
-        .pin_remote_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .map(ToString::to_string)
+/// Load the shared pin configuration. An explicitly configured
+/// `pin_remote_file` must exist; the default path is optional.
+fn pin_settings(config: &ma_core::Config) -> Result<Option<crate::pinning::PinSettings>> {
+    let explicit = config
+        .extra
+        .get("pin_remote_file")
+        .and_then(serde_yaml::Value::as_str)
+        .is_some_and(|value| !value.trim().is_empty());
+    let Some(path) = pin_service_file_path(config) else {
+        return Ok(None);
+    };
+    match crate::pinning::PinSettings::load(&path)? {
+        Some(settings) => Ok(Some(settings)),
+        None if explicit => Err(anyhow!("pin_remote_file {} does not exist", path.display())),
+        None => Ok(None),
+    }
+}
+
+/// Resolved remote-pin setup from `pin.yaml`.
+struct RemotePinSetup {
+    service: crate::pinning::RemotePinService,
+    configured_name: Option<String>,
+    overwrite: bool,
+}
+
+/// Resolve the remote pinning service, managed-name base and overwrite policy
+/// from the shared `pin.yaml`.
+///
+/// Every remote pinning setting comes from that file; `pin_remote` in
+/// `ma.yaml` and the other ma-core pin fields are ignored. The `embedded`
+/// backend needs `api_url` plus `api_secret`; the `kubo` backend needs
+/// `service`.
+fn remote_pin_setup(config: &ma_core::Config, embedded: bool) -> Option<RemotePinSetup> {
+    let settings = match pin_settings(config) {
+        Ok(Some(settings)) => settings,
+        Ok(None) => return None,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "{}",
+                crate::i18n::t("bootstrap-remote-root-pin-misconfigured")
+            );
+            return None;
+        }
+    };
+    if !settings.is_enabled() {
+        return None;
+    }
+    let overwrite = settings.overwrite();
+    let service = if embedded {
+        settings
+            .api_url
+            .zip(settings.api_secret)
+            .map(|(api_url, token)| crate::pinning::RemotePinService::PinningApi { api_url, token })
+    } else {
+        settings
+            .service
+            .map(|service| crate::pinning::RemotePinService::Kubo {
+                kubo_url: config.kubo_rpc_url.clone(),
+                service,
+            })
+    };
+    let Some(service) = service else {
+        tracing::warn!(
+            "{}",
+            crate::i18n::t("bootstrap-remote-root-pin-misconfigured")
+        );
+        return None;
+    };
+    Some(RemotePinSetup {
+        service,
+        configured_name: settings.pin_remote_name,
+        overwrite,
+    })
+}
+
+fn remote_pin_target_named(setup: RemotePinSetup, name: String) -> RemotePinTarget {
+    RemotePinTarget {
+        name,
+        overwrite: setup.overwrite,
+        service: setup.service,
+    }
 }
 
 pub fn runtime_remote_pin_target(config: &ma_core::Config) -> Option<RemotePinTarget> {
-    let name = configured_pin_name(config).map_or_else(
+    let setup = remote_pin_setup(config, crate::content::is_embedded())?;
+    let name = setup.configured_name.as_deref().map_or_else(
         || default_remote_root_pin_name(&config.slug),
         daily_pin_name,
     );
-    remote_pin_target_with_name(config, name, crate::content::is_embedded())
+    Some(remote_pin_target_named(setup, name))
 }
 
 pub fn runtime_did_remote_pin_target(config: &ma_core::Config) -> Option<RemotePinTarget> {
-    let name = configured_pin_name(config).map_or_else(
+    let setup = remote_pin_setup(config, crate::content::is_embedded())?;
+    let name = setup.configured_name.as_deref().map_or_else(
         || runtime_did_remote_pin_name(&config.slug),
         |base| daily_pin_name(format!("{base}-did")),
     );
-    remote_pin_target_with_name(config, name, crate::content::is_embedded())
+    Some(remote_pin_target_named(setup, name))
 }
 
 pub async fn replace_remote_root_pin(
@@ -1000,10 +1041,24 @@ pub async fn load_entities(args: LoadEntitiesArgs<'_>) -> (usize, Option<String>
         native_factories: native_factories.clone(),
     });
 
-    // Native entities (`#scheduler`) first, then Wasm entities phase by phase.
-    // Every phase is a barrier: all entities in an earlier phase are registered
-    // before any entity in a later phase runs `:init` (rooms before agents).
-    // Within a phase entities load concurrently.
+    let (native_jobs, phases) = group_load_jobs(fetched);
+    let mut outcomes = load_jobs_in_parallel(Arc::clone(&env), native_jobs).await;
+    for (_, jobs) in phases {
+        outcomes.extend(load_jobs_in_parallel(Arc::clone(&env), jobs).await);
+    }
+    outcomes.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let mut manifest = Arc::try_unwrap(manifest).unwrap_or_else(|arc| (*arc).clone());
+    apply_load_outcomes(&kubo_url, root_cid, &mut manifest, outcomes).await
+}
+
+/// Native entities (`#scheduler`) go first, then Wasm entities phase by phase.
+/// Every phase is a barrier: all entities in an earlier phase are registered
+/// before any entity in a later phase runs `:init` (rooms before agents).
+/// Within a phase entities load concurrently.
+fn group_load_jobs(
+    fetched: Vec<(String, EntityNode, Arc<KindNode>)>,
+) -> (Vec<LoadJob>, BTreeMap<u64, Vec<LoadJob>>) {
     let mut native_jobs = Vec::new();
     let mut phases: BTreeMap<u64, Vec<LoadJob>> = BTreeMap::new();
     for (name, node, kind_node) in fetched {
@@ -1032,13 +1087,19 @@ pub async fn load_entities(args: LoadEntitiesArgs<'_>) -> (usize, Option<String>
             }
         }
     }
-    let mut outcomes = load_jobs_in_parallel(Arc::clone(&env), native_jobs).await;
-    for (_, jobs) in phases {
-        outcomes.extend(load_jobs_in_parallel(Arc::clone(&env), jobs).await);
-    }
-    outcomes.sort_by(|a, b| a.name.cmp(&b.name));
+    (native_jobs, phases)
+}
 
-    let mut manifest = Arc::try_unwrap(manifest).unwrap_or_else(|arc| (*arc).clone());
+/// Merge the load outcomes back into `manifest` and publish the updated
+/// manifest, swapping the local root pin, when any entity node changed.
+/// Remote publication is handled by explicit `#root:publish` or the periodic
+/// republish task.
+async fn apply_load_outcomes(
+    kubo_url: &str,
+    root_cid: &str,
+    manifest: &mut RuntimeManifest,
+    outcomes: Vec<EntityLoadOutcome>,
+) -> (usize, Option<String>) {
     let mut loaded = 0usize;
     let mut manifest_updated = false;
     let mut routing_prefixes: HashMap<String, String> = HashMap::new();
@@ -1062,11 +1123,9 @@ pub async fn load_entities(args: LoadEntitiesArgs<'_>) -> (usize, Option<String>
         return (loaded, None);
     }
 
-    // Publish updated manifest and swap the local root pin. Remote publication
-    // is handled by explicit `#root:publish` or the periodic republish task.
-    match content::dag_put(&kubo_url, &manifest).await {
+    match content::dag_put(kubo_url, manifest).await {
         Ok(new_root) => {
-            if let Err(e) = content::pin_update(&kubo_url, root_cid, &new_root).await {
+            if let Err(e) = content::pin_update(kubo_url, root_cid, &new_root).await {
                 tracing::warn!(old = %root_cid, new = %new_root, error = %e, "{}", crate::i18n::t("bootstrap-lifecycle-manifest-pin-update-failed"));
             }
             tracing::info!(root_cid = %new_root, "{}", crate::i18n::t("bootstrap-lifecycle-manifest-published"));
@@ -1449,8 +1508,9 @@ pub async fn save_all_entity_states(
 mod tests {
     use super::{
         apply_kinds_overlay, apply_kinds_tree_overlay, default_remote_root_pin_name,
-        owner_did_remote_pin_name, remote_pin_target_with_name, runtime_did_remote_pin_name,
-        runtime_did_remote_pin_target, runtime_remote_pin_target, BootstrapYaml,
+        owner_did_remote_pin_name, remote_pin_setup, remote_pin_target_named,
+        runtime_did_remote_pin_name, runtime_did_remote_pin_target, runtime_remote_pin_target,
+        BootstrapYaml,
     };
     use crate::entity::{EntityNode, Evaluator, IpldLink, KindNode, KindTree, RuntimeManifest};
     use ma_core::{check_cap, CAP_IDENTITY_PUBLISH, CAP_IPFS};
@@ -1498,40 +1558,125 @@ mod tests {
 
     #[test]
     fn configured_pin_name_applies_to_root_and_derives_the_did_name() {
-        let config = ma_core::Config::from_yaml_str(
-            "slug: sky\npin_remote: true\npin_remote_service: pinata\npin_remote_name: my-pins\npin_overwrite: true\n",
-        )
-        .expect("config");
+        let file = temp_pin_file(
+            "configured-name",
+            "pin_remote: true\nservice: pinata\npin_remote_name: my-pins\npin_overwrite: true\n",
+        );
+        let config = config_with_pin_file(&file);
 
         let root = runtime_remote_pin_target(&config).expect("root pin config");
         let did = runtime_did_remote_pin_target(&config).expect("DID pin config");
 
         assert_daily_name(&root.name, "my-pins");
         assert_daily_name(&did.name, "my-pins-did");
+        let _ = std::fs::remove_file(file);
+    }
+
+    fn temp_pin_file(name: &str, contents: &str) -> std::path::PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("ma-runtime-{name}-{}.yaml", std::process::id()));
+        std::fs::write(&path, contents).expect("write pin config file");
+        path
+    }
+
+    fn config_with_pin_file(file: &std::path::Path) -> ma_core::Config {
+        ma_core::Config::from_yaml_str(&format!("slug: sky\npin_remote_file: {}\n", file.display()))
+            .expect("config")
+    }
+
+    fn pin_target(
+        config: &ma_core::Config,
+        name: &str,
+        embedded: bool,
+    ) -> Option<super::RemotePinTarget> {
+        let setup = remote_pin_setup(config, embedded)?;
+        Some(remote_pin_target_named(setup, name.to_string()))
     }
 
     #[test]
-    fn embedded_remote_pin_uses_pinning_service_api_credentials() {
-        let config = ma_core::Config::from_yaml_str(
-            "slug: sky\npin_remote: true\npin_remote_name: my-pins\npin_remote_api_url: https://pins.example/psa\npin_remote_api_secret: token\n",
-        )
-        .expect("config");
+    fn embedded_remote_pin_reads_settings_from_pin_file() {
+        let file = temp_pin_file(
+            "embedded-pin",
+            "pin_remote: true\nservice: pinata\napi_url: https://pins.example/psa\napi_secret: token\n",
+        );
+        let config = config_with_pin_file(&file);
 
-        let target = remote_pin_target_with_name(&config, "my-pins".to_string(), true)
-            .expect("embedded pin target");
+        let target = pin_target(&config, "my-pins", true).expect("embedded pin target");
 
         assert_eq!(target.service.label(), "https://pins.example/psa");
         assert!(target.overwrite);
+        let _ = std::fs::remove_file(file);
     }
 
     #[test]
     fn embedded_remote_pin_requires_api_credentials() {
-        let config = ma_core::Config::from_yaml_str(
-            "slug: sky\npin_remote: true\npin_remote_api_url: https://pins.example/psa\n",
-        )
+        let file = temp_pin_file(
+            "embedded-pin-no-secret",
+            "pin_remote: true\napi_url: https://pins.example/psa\n",
+        );
+        let config = config_with_pin_file(&file);
+
+        assert!(pin_target(&config, "my-pins", true).is_none());
+        let _ = std::fs::remove_file(file);
+    }
+
+    #[test]
+    fn kubo_remote_pin_uses_settings_from_pin_file() {
+        let file = temp_pin_file(
+            "kubo-pin",
+            "pin_remote: true\nservice: pinata\npin_overwrite: false\n",
+        );
+        let config = config_with_pin_file(&file);
+
+        let target = pin_target(&config, "my-pins", false).expect("kubo pin target");
+
+        assert_eq!(target.service.label(), "pinata");
+        assert!(!target.overwrite);
+        let _ = std::fs::remove_file(file);
+    }
+
+    #[test]
+    fn pin_settings_in_ma_yaml_are_ignored() {
+        let file = temp_pin_file("ma-yaml-ignored", "service: pinata\n");
+        let config = ma_core::Config::from_yaml_str(&format!(
+            "slug: sky\npin_remote: true\npin_remote_service: pinata\npin_remote_name: my-pins\npin_overwrite: false\npin_remote_file: {}\n",
+            file.display()
+        ))
         .expect("config");
 
-        assert!(remote_pin_target_with_name(&config, "my-pins".to_string(), true).is_none());
+        assert!(runtime_remote_pin_target(&config).is_none());
+        let _ = std::fs::remove_file(file);
+    }
+
+    #[test]
+    fn relative_pin_remote_file_resolves_against_the_config_file() {
+        let dir =
+            std::env::temp_dir().join(format!("ma-runtime-pin-relative-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp config dir");
+        std::fs::write(
+            dir.join("pin.yaml"),
+            "pin_remote: true\napi_url: https://pins.example/psa\napi_secret: token\n",
+        )
+        .expect("write pin config file");
+        let mut config = ma_core::Config::from_yaml_str("slug: sky\npin_remote_file: pin.yaml\n")
+            .expect("config");
+        config.config_path = Some(dir.join("sky.yaml"));
+
+        let target = pin_target(&config, "my-pins", true).expect("embedded pin target");
+
+        assert_eq!(target.service.label(), "https://pins.example/psa");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn missing_explicit_pin_remote_file_disables_remote_pinning() {
+        let missing = std::env::temp_dir().join(format!(
+            "ma-runtime-pin-missing-{}.yaml",
+            std::process::id()
+        ));
+        let config = config_with_pin_file(&missing);
+
+        assert!(pin_target(&config, "my-pins", true).is_none());
     }
 
     #[test]

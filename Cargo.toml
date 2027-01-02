@@ -65,7 +65,7 @@ unic-langid = "0.9"
 # RUSTSEC-2026-0634/-0637 advisories affecting published Extism 1.41.0
 # (wasmtime ^49). Revert to the published crate once upstream ships a release
 # on a patched Wasmtime line.
-wasmtime = "50.0.4"
+wasmtime = "50.0.5"
 zeroize = "1"
 
 [dev-dependencies]

@@ -93,7 +93,9 @@ impl MockPinningService {
         let pins = self.state.pins.lock().await;
         let mut matching: Vec<&PinRecord> = pins.iter().filter(|pin| pin.name == name).collect();
         matching.sort_by(|a, b| b.created.cmp(&a.created));
-        matching.iter().map(|pin| pin.cid.clone()).collect()
+        let cids: Vec<String> = matching.iter().map(|pin| pin.cid.clone()).collect();
+        drop(pins);
+        cids
     }
 
     /// Number of `POST /pins` requests served so far.
@@ -172,9 +174,10 @@ async fn list_pins(
             "invalid access token",
         );
     }
-    let statuses: Vec<String> = query_arg(raw.as_deref(), "status")
-        .map(|raw| raw.split(',').map(str::to_string).collect())
-        .unwrap_or_else(|| vec!["pinned".to_string()]);
+    let statuses: Vec<String> = query_arg(raw.as_deref(), "status").map_or_else(
+        || vec!["pinned".to_string()],
+        |raw| raw.split(',').map(str::to_string).collect(),
+    );
     let name = query_arg(raw.as_deref(), "name");
     let before = query_arg(raw.as_deref(), "before");
     let limit = query_arg(raw.as_deref(), "limit")
@@ -196,6 +199,7 @@ async fn list_pins(
         .take(page_size)
         .map(pin_status_json)
         .collect();
+    drop(pins);
     Json(json!({ "count": count, "results": results })).into_response()
 }
 
@@ -247,8 +251,11 @@ async fn remove_pin(
     let mut pins = state.pins.lock().await;
     let before = pins.len();
     pins.retain(|pin| pin.requestid != requestid);
-    if pins.len() == before {
-        return failure(StatusCode::NOT_FOUND, "NOT_FOUND", "no such pin");
+    let removed = pins.len() != before;
+    drop(pins);
+    if removed {
+        StatusCode::ACCEPTED.into_response()
+    } else {
+        failure(StatusCode::NOT_FOUND, "NOT_FOUND", "no such pin")
     }
-    StatusCode::ACCEPTED.into_response()
 }
