@@ -12,5 +12,17 @@
 #
 # Remove these ignores once tokio-cron-scheduler (and the iroh/netwatch/wmi
 # chain) move off chrono.
+#
+# RUSTSEC-2024-0436: paste is unmaintained.
+#
+# paste is a build-time proc macro reached only through the libp2p interface
+# watcher: libp2p -> if-watch -> rtnetlink/netlink-proto -> netlink-packet-core
+# 0.8.x. It is never linked into the binary and the advisory is "unmaintained",
+# not a vulnerability. There is no upgrade path today: libp2p 0.57 (latest)
+# requires if-watch 3.2.2 (latest), which pins netlink-packet-core ^0.8.1, and
+# 0.8.2 is the last 0.8.x release (only 0.9+ dropped paste).
+#
+# Remove this ignore once if-watch and rtnetlink move to
+# netlink-packet-core 0.9+.
 [advisories]
-ignore = ["RUSTSEC-2026-0543", "RUSTSEC-2026-0555"]
+ignore = ["RUSTSEC-2024-0436", "RUSTSEC-2026-0543", "RUSTSEC-2026-0555"]

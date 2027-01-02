@@ -248,6 +248,30 @@ zeroize = "1"
 `ma-did` crate no longer exists — it was merged into `ma-core` — and must
 never be added as a dependency.
 
+### Outstanding RustSec advisories
+
+`make audit` (`cargo audit --deny warnings`) is part of `make test`, and the
+ignored advisories live in `.cargo/audit.toml`. Every entry there is an
+**outstanding** advisory that is still present in `Cargo.lock`, not a
+permanent exemption. They are listed here so they are not forgotten:
+
+| Advisory | Crate | Why it is still ignored | Removal condition |
+|----------|-------|-------------------------|-------------------|
+| `RUSTSEC-2024-0436` | `paste` (unmaintained) | Build-time proc macro from `libp2p` → `if-watch` → `rtnetlink`/`netlink-proto` → `netlink-packet-core` 0.8.x; never linked into the binary. | `if-watch`/`rtnetlink` accepting `netlink-packet-core` 0.9+ (libp2p 0.57 / if-watch 3.2.2, both latest, pin 0.8.x) |
+| `RUSTSEC-2026-0543` | `chrono` (unmaintained) | Required by `tokio-cron-scheduler` (via `croner`, `chrono-tz`) and, on Windows, `ma-core` → `iroh` → `netwatch` → `wmi`. | `tokio-cron-scheduler` (and that chain) moving off `chrono` |
+| `RUSTSEC-2026-0555` | `chrono-tz` (unmaintained) | Transitive through `tokio-cron-scheduler`'s timezone support. | Same as `chrono` |
+
+Rules:
+
+- Do not add a new ignore without a real upstream blocker; fix by updating the
+  dependency whenever a patched release exists.
+- Whenever `libp2p`, `if-watch`, `tokio-cron-scheduler`, or `ma-core` is
+  updated, re-check this list and drop any ignore whose removal condition is
+  now met — from `.cargo/audit.toml` **and** from this table in the same
+  commit.
+- Update this table whenever the dependency chain or the latest published
+  versions change, so the stated removal condition stays truthful.
+
 ### DID document publication
 
 - Keep `ma-core` at `^0.16` or newer and use the published crate, never a
