@@ -17,6 +17,7 @@ env:
 jobs:
   build:
     name: ${{ matrix.target }}
+    needs: clippy
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -141,7 +142,8 @@ jobs:
           path: dist/
 
   # Mirrors `make test` in the Makefile: keep both in sync so a green
-  # `make test` means a green run here.
+  # `make test` means a green run here. This job is the gate: build, deb and
+  # release wait for it, so a lint failure stops every other job from starting.
   clippy:
     name: clippy / fmt
     runs-on: ubuntu-latest
@@ -177,6 +179,7 @@ jobs:
   # Debian and Ubuntu releases able to install the package.
   deb:
     name: deb (${{ matrix.deb_arch }})
+    needs: clippy
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -226,7 +229,7 @@ jobs:
 
   release:
     name: GitHub Release
-    needs: [build, deb]
+    needs: [clippy, build, deb]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/')
     permissions:
